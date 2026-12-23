@@ -1,0 +1,44 @@
+# Dependencies
+node_modules/
+
+# Expo & React Native
+.expo/
+dist/
+web-build/
+android/
+ios/
+*.jks
+*.keystore
+*.p8
+*.p12
+*.key
+*.mobileprovision
+*.orig.*
+
+# Build artifacts
+*.apk
+*.aab
+*.log
+npm-debug.*
+yarn-debug.*
+yarn-error.*
+
+# IDE & OS
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Env & Secrets
+.env
+.env.*
+!.env.example
+
+# Test & Coverage
+coverage/
+.jest/
+
+# Never commit personal health logs
+raw_logs/
+workouts/
+*.xlsx
