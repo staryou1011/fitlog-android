@@ -9,7 +9,7 @@ import {
   summarizeHistory, type SessionSummary, type WorkoutSession,
 } from '../../src/db/database';
 import { shareWorkoutLog } from '../../src/services/logExport';
-import type { PlanSetTemplate } from '../../src/types/workout';
+import type { LoadType, PlanSetTemplate } from '../../src/types/workout';
 
 function signed(value: number) {
   return value > 0 ? `+${value}` : String(value);
@@ -30,6 +30,20 @@ function repsDifference(template: PlanSetTemplate, actual: number | null) {
   return '范围内';
 }
 
+function loadTypeFor(exercise: WorkoutSession['exercises'][number], log: WorkoutSession['exercises'][number]['sets'][number]['log']): LoadType {
+  return log.load_type ?? exercise.load_type
+    ?? (exercise.load_basis === '自重' ? 'bodyweight' : exercise.load_basis === '外加负重' ? 'bodyweight_plus' : 'weighted');
+}
+
+function actualLoadText(exercise: WorkoutSession['exercises'][number], log: WorkoutSession['exercises'][number]['sets'][number]['log']) {
+  const type = loadTypeFor(exercise, log);
+  const reps = log.actual_reps ?? '未记';
+  if (type === 'bodyweight') return `自重 × ${reps} 次`;
+  const load = log.extra_load_kg ?? log.actual_weight_kg;
+  if (type === 'bodyweight_plus') return `自重+${load == null ? '未记' : `${load} kg`} × ${reps} 次 · 外加负重容量`;
+  return `${log.actual_weight_kg == null ? '未记' : `${log.actual_weight_kg} kg`} × ${reps} 次`;
+}
+
 export default function HistoryScreen() {
   const { session: requestedSession, detail } = useLocalSearchParams<{ session?: string; detail?: string }>();
   const [history, setHistory] = useState<SessionSummary[]>([]);
@@ -40,6 +54,8 @@ export default function HistoryScreen() {
   const [sharing, setSharing] = useState(false);
   const [saving, setSaving] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const [query, setQuery] = useState('');
+  const [range, setRange] = useState<'all' | '7d' | 'month'>('all');
   const [edit, setEdit] = useState<{ exerciseKey: string; setKey: string; text: string } | null>(null);
   const selected = useRef('');
   const deleteLock = useRef(false);
@@ -143,6 +159,18 @@ export default function HistoryScreen() {
   }
 
   const stats = summarizeHistory(history);
+  const today = new Date();
+  const todayKey = [today.getFullYear(), today.getMonth() + 1, today.getDate()].map((value) => String(value).padStart(2, '0')).join('-');
+  const firstRecent = new Date(today.getFullYear(), today.getMonth(), today.getDate() - 6);
+  const recentKey = [firstRecent.getFullYear(), firstRecent.getMonth() + 1, firstRecent.getDate()].map((value) => String(value).padStart(2, '0')).join('-');
+  const monthKey = todayKey.slice(0, 7);
+  const normalizedQuery = query.trim().toLowerCase();
+  const filteredHistory = history.filter((item) => {
+    if (range === '7d' && (item.date < recentKey || item.date > todayKey)) return false;
+    if (range === 'month' && !item.date.startsWith(monthKey)) return false;
+    if (!normalizedQuery) return true;
+    return `${item.title} ${item.day_type} ${item.date} ${item.source_plan_id ?? ''}`.toLowerCase().includes(normalizedQuery);
+  });
 
   return (
     <SafeAreaView style={ui.screen} edges={['top', 'left', 'right']}>
@@ -166,15 +194,22 @@ export default function HistoryScreen() {
             ))}
           </View>
         </View>
+        <View style={styles.filters}>
+          <TextInput value={query} onChangeText={setQuery} placeholder="搜索日期、训练、计划" placeholderTextColor={colors.muted} style={[ui.input, styles.search]} />
+          <View style={ui.wrap}>
+            {([['all', '全部'], ['7d', '近 7 天'], ['month', '本月']] as const).map(([value, label]) => <Action key={value} pill selected={range === value} onPress={() => setRange(value)}>{label}</Action>)}
+          </View>
+        </View>
         {!!error && <Text style={ui.warning} accessibilityLiveRegion="polite">{error}</Text>}
         {loading && <ActivityIndicator color={colors.accent} />}
         {!loading && history.length === 0 && <View style={[ui.card, styles.empty]}>
           <View style={styles.emptyIcon}><MaterialCommunityIcons name="calendar-blank-outline" size={26} color={colors.info} /></View>
           <Text style={ui.heading}>还没有训练记录</Text>
           <Text style={ui.muted}>完成一次训练后，即可在这里查看组次、休息和训练量。</Text>
-          <Action icon="arrow-right" onPress={() => router.navigate('/(tabs)')}>前往今日训练</Action>
+          <Action icon="arrow-right" onPress={() => router.navigate({ pathname: '/(tabs)/dashboard', params: { view: 'training' } })}>前往实际训练</Action>
         </View>}
-        {history.map((item) => {
+        {!loading && history.length > 0 && filteredHistory.length === 0 && <View style={ui.card}><Text style={ui.muted}>没有匹配的训练记录。</Text></View>}
+        {filteredHistory.map((item) => {
           const active = expanded === item.session_id;
           const [year, month, day] = item.date.split('-');
           const minutes = Math.max(0, Math.round((Date.parse(item.ended_at ?? item.started_at) - Date.parse(item.started_at)) / 60000));
@@ -200,7 +235,9 @@ export default function HistoryScreen() {
               <View style={ui.wrap}>
                 <Badge icon="clock-outline">{minutes} 分钟</Badge>
                 <Badge icon="check-circle-outline">{item.completedSets}/{item.totalSets} 组</Badge>
-                <Badge tone="info" icon="weight">{Math.round(item.volumeKg * 10) / 10} kg 容量</Badge>
+                {item.volumeKg > 0 && <Badge tone="info" icon="weight">{Math.round(item.volumeKg * 10) / 10} kg 容量</Badge>}
+                {item.bodyweightSets > 0 && <Badge tone="info">自重 · {item.bodyweightReps} 次</Badge>}
+                {item.bodyweightPlusVolumeKg > 0 && <Badge tone="warning">自重+ · {Math.round(item.bodyweightPlusVolumeKg * 10) / 10} kg 外加负重容量</Badge>}
               </View>
               <View style={ui.wrap}>
                 <Action icon={active ? 'chevron-up' : 'chevron-down'} disabled={saving || deleting}
@@ -223,8 +260,8 @@ export default function HistoryScreen() {
                         <View key={key} style={styles.set}>
                           <Text style={ui.text}>{log.set_type} {log.set_index} · {log.completed ? '完成' : log.skipped_reason ?? '未完成'}</Text>
                           <Text style={ui.muted}>计划 {log.planned_weight_kg ?? '—'} kg × {template.target_reps_range?.join('–') ?? log.planned_reps ?? '—'} 次</Text>
-                          <Text style={ui.muted}>实做 {log.actual_weight_kg ?? '—'} kg × {log.actual_reps ?? '—'} 次</Text>
-                          <Text style={ui.muted}>偏差 {difference(log.planned_weight_kg, log.actual_weight_kg)} kg / {repsDifference(template, log.actual_reps)}</Text>
+                          <Text style={ui.muted}>实做 {actualLoadText(exercise, log)}</Text>
+                          <Text style={ui.muted}>偏差 {loadTypeFor(exercise, log) === 'bodyweight' ? '自重' : `${difference(log.planned_weight_kg, log.actual_weight_kg)} kg`} / {repsDifference(template, log.actual_reps)}</Text>
                           {log.rir !== null && <Text style={ui.muted}>RIR {log.rir === 4 ? '4+' : log.rir}</Text>}
                           {log.form_stable !== null && <Text style={ui.muted}>动作{log.form_stable ? '稳定' : '不稳定'}</Text>}
                           {log.note && <Text style={ui.muted}>{log.note}</Text>}
@@ -270,6 +307,8 @@ export default function HistoryScreen() {
 
 const styles = StyleSheet.create({
   overview: { backgroundColor: '#10201C', borderColor: colors.accentBorder },
+  filters: { gap: 10, padding: 14, borderRadius: 18, backgroundColor: colors.panel, borderWidth: 1, borderColor: colors.border },
+  search: { minHeight: 44 },
   metrics: { flexDirection: 'row', gap: 8 },
   metric: { flex: 1, minWidth: 0, borderRadius: 13, padding: 9, backgroundColor: colors.accentWash },
   metricNumber: { color: colors.text, fontSize: 25, fontWeight: '800', fontVariant: ['tabular-nums'] },

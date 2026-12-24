@@ -50,10 +50,149 @@ export interface DashboardTraining {
   exercises: DashboardExercise[];
 }
 
+export type EnergyStatus = 'deficit' | 'maintenance' | 'surplus' | 'incomplete';
+
+export interface EnergyProfile {
+  bmr_kcal: number;
+  sedentary_baseline_kcal: number;
+  sedentary_range_kcal: [number, number];
+  strength_session_default_kcal: number;
+  stairs_floor_level: number;
+  stairs_up_kcal: number;
+  stairs_down_kcal: number;
+  stairs_roundtrip_kcal: number;
+  commute_note?: string | null;
+  is_estimated: boolean;
+}
+
+export interface EnergyBalance {
+  intake_kcal: number | null;
+  diet_complete: boolean;
+  baseline_tdee_kcal: number | null;
+  strength_kcal: number | null;
+  cardio_kcal: number | null;
+  stairs_up_count: number | null;
+  stairs_down_count: number | null;
+  stairs_kcal: number | null;
+  estimated_tdee_kcal: number | null;
+  estimated_tdee_range_kcal: [number, number] | null;
+  estimated_deficit_kcal: number | null;
+  status: EnergyStatus;
+  morning_weight_kg: number | null;
+  is_estimated: boolean;
+  note?: string | null;
+}
+
+export type ActualLoadType = 'weighted' | 'bodyweight' | 'bodyweight_plus';
+
+export interface ActualSet {
+  set_index: number;
+  is_warmup: boolean;
+  load_type: ActualLoadType;
+  weight_kg: number | null;
+  extra_load_kg: number | null;
+  reps: number | null;
+  rir: number | null;
+  stability: boolean | null;
+  note?: string | null;
+}
+
+export interface ActualExercise {
+  name: string;
+  load_type: ActualLoadType;
+  working_sets: number;
+  warmup_sets: number;
+  total_reps: number | null;
+  volume_kg: number | null;
+  note?: string | null;
+  sets: ActualSet[];
+}
+
+export interface ActualCardio {
+  activity: string;
+  duration_min: number;
+  intensity: string;
+  device_active_kcal: number | null;
+  note?: string | null;
+}
+
+export interface ActualTraining {
+  has_workout: boolean;
+  session_label?: string | null;
+  duration_min: number | null;
+  total_volume_kg: number | null;
+  working_sets_count: number | null;
+  warmup_sets_count: number | null;
+  avg_rir: number | null;
+  last_set_rir: number | null;
+  exercises: ActualExercise[];
+  cardio: ActualCardio[];
+}
+
+export interface ActualFoodItem {
+  food_code?: string | null;
+  name: string;
+  quantity_g: number | null;
+  kcal: number | null;
+  protein_g: number | null;
+  carbs_g: number | null;
+  fat_g: number | null;
+  confidence?: string | null;
+  note?: string | null;
+}
+
+export type NullableNutritionTotals = { [K in keyof NutritionTotals]: number | null };
+
+export interface ActualMeal {
+  meal_type: string;
+  totals: NutritionTotals;
+  items: ActualFoodItem[];
+}
+
+export interface ActualNutrition {
+  has_logs: boolean;
+  diet_complete: boolean;
+  totals: NullableNutritionTotals | null;
+  meals: ActualMeal[];
+}
+
+export interface TrainingProgressPoint {
+  date: string;
+  avg_weight_kg: number | null;
+  working_sets: number | null;
+  total_reps: number | null;
+  target_reps: number | null;
+  last_set_rir: number | null;
+  passed: boolean | null;
+}
+
+export interface TrainingProgress {
+  bench_8x8_normal: TrainingProgressPoint[];
+  bench_8x8_narrow: TrainingProgressPoint[];
+  recent_days_completed: number | null;
+  recent_days_planned: number | null;
+}
+
+export interface PeriodEnergySummary {
+  window_days: number;
+  complete_diet_days: number;
+  total_intake_kcal: number | null;
+  total_estimated_tdee_kcal: number | null;
+  total_estimated_deficit_kcal: number | null;
+  avg_daily_deficit_kcal: number | null;
+  theoretical_fat_loss_kg: number | null;
+  morning_weight_series: Array<{ date: string; weight_kg: number | null }>;
+  is_estimated: boolean;
+  note?: string | null;
+}
+
 export interface DailyDashboardEntry {
   date: string;
   training?: DashboardTraining | null;
   nutrition?: DashboardNutrition | null;
+  energy_balance?: EnergyBalance | null;
+  actual_training?: ActualTraining | null;
+  actual_nutrition?: ActualNutrition | null;
 }
 
 export interface DashboardPeriod {
@@ -78,6 +217,15 @@ export interface DashboardFeedV1 {
   days: Record<string, DailyDashboardEntry>;
 }
 
+export interface DashboardFeedV2 extends DashboardFeedV1 {
+  feed_revision: 2;
+  energy_profile: EnergyProfile;
+  training_progress: TrainingProgress;
+  period_energy_summary: PeriodEnergySummary;
+}
+
+export type DashboardFeed = DashboardFeedV1 | DashboardFeedV2;
+
 export interface DashboardSource {
   mode: 'url' | 'github';
   url: string;
@@ -94,4 +242,8 @@ export interface DashboardSyncState {
   error: string | null;
   coachNote: string | null;
   period: DashboardPeriod | null;
+  feedRevision?: number;
+  energyProfile?: EnergyProfile | null;
+  trainingProgress?: TrainingProgress | null;
+  periodEnergySummary?: PeriodEnergySummary | null;
 }

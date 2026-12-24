@@ -3,6 +3,7 @@ export type GripType = '正常握' | '窄握' | '不适用';
 export type LiftMode = '适应' | '同重量8×8' | '倒金字塔' | '常规';
 export type SetType = '热身' | '工作组';
 export type LoadBasis = '杠铃总重' | '单只哑铃' | '器械读数' | '外加负重' | '自重' | '助力';
+export type LoadType = 'weighted' | 'bodyweight' | 'bodyweight_plus';
 export type MuscleGroup = '胸' | '背' | '肩' | '腿' | '臀' | '手臂' | '核心' | '有氧';
 export type EquipmentType = '杠铃' | '哑铃' | '固定器械' | '绳索' | '单杠/双杠' | '自重' | '壶铃' | '史密斯机' | '有氧器械';
 export type CardioIntensity = '轻松' | '中等' | '较高' | '未记录';
@@ -30,6 +31,7 @@ export interface PlanExerciseAlternative {
   exercise_id: string;
   name: string;
   load_basis: LoadBasis;
+  load_type?: LoadType;
   target_sets?: number;
   target_reps_range?: [number, number];
   recommended_rest_sec?: number;
@@ -44,6 +46,7 @@ export interface PlanExercise {
   grip: GripType;
   mode: LiftMode;
   load_basis: LoadBasis;
+  load_type?: LoadType;
   cues?: string | null;
   last_summary?: string | null;
   recommended_rest_sec: number;
@@ -91,6 +94,9 @@ export interface LoggedSetV1 {
   rest_before_delta_sec: number | null;
   completed_at: string | null;
   note: string | null;
+  /** Added in v0.4.0. Omitted by legacy sessions and normalized on read. */
+  load_type?: LoadType;
+  extra_load_kg?: number | null;
 }
 
 export interface LoggedExerciseV1 {

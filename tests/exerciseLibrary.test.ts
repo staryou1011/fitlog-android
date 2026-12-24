@@ -184,6 +184,12 @@ describe('10 个核心 / 替代动作精确匹配', () => {
 });
 
 describe('搜索与组合筛选', () => {
+  it('搜索下斜卷腹并为内置自重动作提供默认模式', () => {
+    expect(searchExercises({ query: '\u4e0b\u659c\u5377\u8179' }).map((item) => item.id)).toContain('decline_sit_up');
+    expect(findExerciseByIdOrName('push_up')?.default_load_type).toBe('bodyweight');
+    expect(findExerciseByIdOrName('decline_sit_up')?.default_load_type).toBe('bodyweight');
+  });
+
   it('中文名模糊搜索', () => {
     const results = searchExercises({ query: '卧推' });
     const ids = results.map((item) => item.id);
@@ -308,6 +314,16 @@ describe('自定义动作创建与合并', () => {
     expect(draft.default_rest_sec).toBe(120);
     expect(draft.cues.length).toBeGreaterThanOrEqual(2);
     expect(draft.illustration_key).toBe('squat');
+    expect(draft.default_load_type).toBe('weighted');
+  });
+
+  it('保留自重加负重的自定义动作模式', () => {
+    const draft = createCustomExerciseDraft({
+      name: '自定义双杠', muscle_group: '胸', equipment: '自重',
+      default_load_basis: '外加负重', default_load_type: 'bodyweight_plus',
+    });
+    expect(draft.default_load_type).toBe('bodyweight_plus');
+    expect(draft.default_load_basis).toBe('外加负重');
   });
 
   it('空名称或非法枚举会抛出错误', () => {

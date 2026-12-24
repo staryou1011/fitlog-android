@@ -109,7 +109,7 @@ export default function SettingsScreen() {
         <View style={ui.card}>
           <SectionHeading icon="folder-outline">数据与计划</SectionHeading>
           <Action icon="clipboard-text-outline" onPress={() => router.navigate({
-            pathname: '/(tabs)', params: { manage: String(Date.now()) },
+            pathname: '/(tabs)/dashboard', params: { manage: String(Date.now()) },
           })}>管理、导入和分享计划</Action>
         </View>
         <View style={ui.card}>

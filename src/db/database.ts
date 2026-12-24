@@ -3,9 +3,9 @@ import { DEFAULT_PLAN } from '../data/defaultPlan';
 import { BUILTIN_EXERCISES } from '../data/exerciseLibrary';
 import { correctRest, type ActiveRest } from '../services/restTimer';
 import { isDashboardDate, localDateKey } from '../services/dashboardDates';
-import type { DailyDashboardEntry, DashboardFeedV1, DashboardSource, DashboardSyncState } from '../types/dashboardFeed';
+import type { DailyDashboardEntry, DashboardFeed, DashboardSource, DashboardSyncState } from '../types/dashboardFeed';
 import type {
-  DayType, LoggedCardioV1, LoggedSetV1, PlanDay, PlanExercise, PlanSetTemplate, SetType, WorkoutPlanV1,
+  DayType, LoadType, LoggedCardioV1, LoggedSetV1, PlanDay, PlanExercise, PlanSetTemplate, SetType, WorkoutPlanV1,
 } from '../types/workout';
 
 export interface SessionSet {
@@ -21,6 +21,7 @@ export interface SessionExercise {
   grip: PlanExercise['grip'];
   mode: PlanExercise['mode'];
   load_basis: PlanExercise['load_basis'];
+  load_type?: LoadType;
   original: PlanExercise;
   recommendedRestSec: number;
   cues: string | null;
@@ -47,7 +48,7 @@ export interface WorkoutSession {
 
 export type SessionSummary = Pick<WorkoutSession,
   'session_id' | 'day_id' | 'source_plan_id' | 'title' | 'date' | 'round' | 'day_type' | 'started_at' | 'ended_at'
-> & { totalSets: number; completedSets: number; workingSets: number; volumeKg: number };
+> & { totalSets: number; completedSets: number; workingSets: number; volumeKg: number; bodyweightReps: number; bodyweightSets: number; bodyweightPlusVolumeKg: number };
 
 export function summarizeHistory(history: readonly SessionSummary[], today = new Date()) {
   const first = new Date(today.getFullYear(), today.getMonth(), today.getDate() - 6);
@@ -94,11 +95,8 @@ type StoredSession = Omit<WorkoutSession, 'exercises'> & { exercises: Omit<Sessi
 type StoredPlan = Omit<WorkoutPlanV1, 'days'>;
 type StoredDay = Omit<PlanDay, 'exercises'>;
 
-export function createSessionSet(key: string, type: SetType, template: PlanSetTemplate): SessionSet {
-  return {
-    key,
-    template,
-    log: {
+export function createSessionSet(key: string, type: SetType, template: PlanSetTemplate, loadType?: LoadType): SessionSet {
+  const log: LoggedSetV1 = {
       set_type: type,
       set_index: template.set_index,
       completed: false,
@@ -114,15 +112,31 @@ export function createSessionSet(key: string, type: SetType, template: PlanSetTe
       rest_before_delta_sec: null,
       completed_at: null,
       note: null,
-    },
   };
+  if (loadType) {
+    log.load_type = loadType;
+    log.extra_load_kg = null;
+  }
+  return {
+    key,
+    template,
+    log,
+  };
+}
+
+function loadTypeForExercise(exercise: PlanExercise): LoadType | undefined {
+  if (exercise.load_type) return exercise.load_type;
+  if (exercise.load_basis === '自重') return 'bodyweight';
+  if (exercise.load_basis === '外加负重') return 'bodyweight_plus';
+  return undefined;
 }
 
 export function createSessionExercise(exercise: PlanExercise, key: string, original = exercise): SessionExercise {
   const sets: SessionSet[] = [];
+  const loadType = loadTypeForExercise(exercise);
   const append = (type: SetType, templates: PlanSetTemplate[]) => {
     [...templates].sort((a, b) => a.set_index - b.set_index).forEach((template) => {
-      sets.push(createSessionSet(`${key}:${type}:${template.set_index}`, type, template));
+      sets.push(createSessionSet(`${key}:${type}:${template.set_index}`, type, template, loadType));
     });
   };
   append('热身', exercise.warmup_sets);
@@ -135,6 +149,7 @@ export function createSessionExercise(exercise: PlanExercise, key: string, origi
     grip: exercise.grip,
     mode: exercise.mode,
     load_basis: exercise.load_basis,
+    load_type: loadType,
     original,
     recommendedRestSec: exercise.recommended_rest_sec,
     cues: exercise.cues ?? null,
@@ -456,7 +471,14 @@ async function readSession(db: SQLiteDatabase, sessionId: string | null): Promis
   }
   return {
     ...session,
-    exercises: session.exercises.map((exercise) => ({ ...exercise, sets: setsByExercise.get(exercise.key) ?? [] })),
+    exercises: session.exercises.map((exercise) => {
+      const loadType = exercise.load_type ?? (exercise.load_basis === '自重'
+        ? 'bodyweight' : exercise.load_basis === '外加负重' ? 'bodyweight_plus' : undefined);
+      const sets = (setsByExercise.get(exercise.key) ?? []).map((set) => loadType && !set.log.load_type
+        ? { ...set, log: { ...set.log, load_type: loadType, extra_load_kg: null } }
+        : set);
+      return { ...exercise, load_type: loadType, sets };
+    }),
   };
 }
 
@@ -525,25 +547,50 @@ export function correctHistoricalRest(sessionId: string, exerciseKey: string, se
 
 export function listWorkoutHistory(): Promise<SessionSummary[]> {
   return access(async (db) => {
-    const rows = await db.getAllAsync<{
-      body: string; totalSets: number; completedSets: number; workingSets: number; volumeKg: number;
-    }>(`
-      SELECT s.body,
-        COUNT(l.position) AS totalSets,
-        COUNT(CASE WHEN json_extract(l.body, '$.log.completed') = 1 THEN 1 END) AS completedSets,
-        COUNT(CASE WHEN json_extract(l.body, '$.log.completed') = 1
-          AND json_extract(l.body, '$.log.set_type') = '工作组' THEN 1 END) AS workingSets,
-        COALESCE(SUM(CASE WHEN json_extract(l.body, '$.log.completed') = 1
-          THEN json_extract(l.body, '$.log.actual_weight_kg') * json_extract(l.body, '$.log.actual_reps') END), 0) AS volumeKg
-      FROM workout_sessions s
-      LEFT JOIN set_logs l ON l.session_id = s.session_id
-      WHERE s.ended_at IS NOT NULL GROUP BY s.session_id ORDER BY s.ended_at DESC, s.session_id
+    const rows = await db.getAllAsync<{ body: string; exercise_key: string | null; set_body: string | null }>(`
+      SELECT s.body, l.exercise_key, l.body AS set_body
+      FROM workout_sessions s LEFT JOIN set_logs l ON l.session_id = s.session_id
+      WHERE s.ended_at IS NOT NULL ORDER BY s.ended_at DESC, s.session_id, l.position
     `);
-    return rows.map(({ body, totalSets, completedSets, workingSets, volumeKg }) => {
-      const { session_id, source_plan_id, day_id, title, date, round, day_type, started_at, ended_at }: StoredSession =
-        JSON.parse(body);
+    const grouped = new Map<string, { body: string; sets: Array<{ exercise_key: string; body: string }> }>();
+    for (const row of rows) {
+      const session = JSON.parse(row.body) as StoredSession;
+      const current = grouped.get(session.session_id) ?? { body: row.body, sets: [] };
+      if (row.exercise_key && row.set_body) current.sets.push({ exercise_key: row.exercise_key, body: row.set_body });
+      grouped.set(session.session_id, current);
+    }
+    return Array.from(grouped.values()).map(({ body, sets }) => {
+      const session = JSON.parse(body) as StoredSession;
+      const { session_id, source_plan_id, day_id, title, date, round, day_type, started_at, ended_at } = session;
+      let completedSets = 0;
+      let workingSets = 0;
+      let volumeKg = 0;
+      let bodyweightReps = 0;
+      let bodyweightSets = 0;
+      let bodyweightPlusVolumeKg = 0;
+      for (const row of sets) {
+        const entry = JSON.parse(row.body) as SessionSet;
+        const exercise = session.exercises.find((item) => item.key === row.exercise_key);
+        const log = entry.log;
+        if (!log.completed) continue;
+        completedSets += 1;
+        if (log.set_type === '\u5de5\u4f5c\u7ec4') workingSets += 1;
+        const loadType = log.load_type ?? exercise?.load_type
+          ?? (exercise?.load_basis === '\u81ea\u91cd' ? 'bodyweight' : exercise?.load_basis === '\u5916\u52a0\u8d1f\u91cd' ? 'bodyweight_plus' : 'weighted');
+        const reps = log.actual_reps ?? 0;
+        if (loadType === 'bodyweight') {
+          bodyweightSets += 1;
+          bodyweightReps += reps;
+        } else if (loadType === 'bodyweight_plus') {
+          const extra = log.extra_load_kg ?? log.actual_weight_kg ?? 0;
+          bodyweightPlusVolumeKg += extra * reps;
+          volumeKg += extra * reps;
+        } else {
+          volumeKg += (log.actual_weight_kg ?? log.planned_weight_kg ?? 0) * reps;
+        }
+      }
       return { session_id, source_plan_id, day_id, title, date, round, day_type, started_at, ended_at,
-        totalSets, completedSets, workingSets, volumeKg };
+        totalSets: sets.length, completedSets, workingSets, volumeKg, bodyweightReps, bodyweightSets, bodyweightPlusVolumeKg };
     });
   });
 }
@@ -598,6 +645,7 @@ export const DEFAULT_DASHBOARD_SOURCE: DashboardSource = {
 };
 const defaultDashboardState: DashboardSyncState = {
   preview: true, lastSyncedAt: null, etag: null, error: null, coachNote: null, period: null,
+  feedRevision: 1, energyProfile: null, trainingProgress: null, periodEnergySummary: null,
 };
 
 async function readDashboardSetting<T>(db: SQLiteDatabase, key: string, defaults: T): Promise<T> {
@@ -633,7 +681,7 @@ export function getDashboardSyncInfo() {
   });
 }
 
-export function saveDashboardFeed(feed: DashboardFeedV1 | null, patch: Partial<DashboardSyncState>) {
+export function saveDashboardFeed(feed: DashboardFeed | null, patch: Partial<DashboardSyncState>) {
   return access((db) => db.withTransactionAsync(async () => {
     if (feed) {
       for (const entry of Object.values(feed.days)) {
@@ -644,6 +692,17 @@ export function saveDashboardFeed(feed: DashboardFeedV1 | null, patch: Partial<D
       }
       if (feed.coach_note !== undefined) patch = { ...patch, coachNote: feed.coach_note };
       if (feed.period_summary !== undefined) patch = { ...patch, period: feed.period_summary };
+      if ('feed_revision' in feed && feed.feed_revision === 2) {
+        patch = {
+          ...patch,
+          feedRevision: feed.feed_revision,
+          energyProfile: feed.energy_profile,
+          trainingProgress: feed.training_progress,
+          periodEnergySummary: feed.period_energy_summary,
+        };
+      } else {
+        patch = { ...patch, feedRevision: 1, energyProfile: null, trainingProgress: null, periodEnergySummary: null };
+      }
     }
     await updateDashboardState(db, patch);
   }));

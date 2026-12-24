@@ -2,14 +2,14 @@
   "expo": {
     "name": "FitLog",
     "slug": "fitlog-android",
-    "version": "0.3.0",
+    "version": "0.4.0",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
     "scheme": "fitlog",
     "userInterfaceStyle": "dark",
     "android": {
       "package": "com.staryou1011.fitlog",
-      "versionCode": 3,
+      "versionCode": 4,
       "allowBackup": false,
       "permissions": ["POST_NOTIFICATIONS", "VIBRATE", "REQUEST_INSTALL_PACKAGES", "INTERNET"],
       "adaptiveIcon": {

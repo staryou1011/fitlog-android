@@ -133,6 +133,7 @@ const alternative = fields({
   name: nonBlank,
   load_basis: oneOf(LOAD_BASES),
 }, {
+  load_type: oneOf(['weighted', 'bodyweight', 'bodyweight_plus']),
   target_sets: positive,
   target_reps_range: range(nonnegative),
   recommended_rest_sec: nonnegative,
@@ -155,6 +156,7 @@ const exercise = fields({
   last_summary: nullable(text),
   recommended_rest_range_sec: nullable(range(nonnegative)),
   alternatives: arrayOf(alternative, 'exercise_id'),
+    load_type: oneOf(['weighted', 'bodyweight', 'bodyweight_plus']),
 });
 
 const day = fields({

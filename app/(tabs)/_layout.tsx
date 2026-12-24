@@ -27,12 +27,8 @@ export default function TabsLayout() {
       tabBarItemStyle: { minHeight: 48, paddingBottom: 4 },
       tabBarLabelStyle: { fontSize: 11, fontWeight: '700' },
     }}>
-      <Tabs.Screen name="index" options={{
-        title: '今日训练',
-        tabBarIcon: tabIcon('dumbbell'),
-      }} />
       <Tabs.Screen name="dashboard" options={{
-        title: '看板日历',
+        title: '看板',
         tabBarIcon: tabIcon('calendar-month-outline'),
       }} />
       <Tabs.Screen name="exercises" options={{
@@ -47,6 +43,7 @@ export default function TabsLayout() {
         title: '设置',
         tabBarIcon: tabIcon('cog-outline'),
       }} />
+      <Tabs.Screen name="index" options={{ href: null }} />
     </Tabs>
   );
 }

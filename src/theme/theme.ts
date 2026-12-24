@@ -10,7 +10,7 @@ const numeric = { fontVariant: ['tabular-nums' as const] };
 
 export const ui = StyleSheet.create({
   screen: { flex: 1, backgroundColor: colors.bg },
-  content: { paddingHorizontal: 18, paddingTop: 16, paddingBottom: 28, gap: 16 },
+  content: { paddingHorizontal: 20, paddingTop: 18, paddingBottom: 30, gap: 18 },
   title: { ...numeric, color: colors.text, fontSize: 32, lineHeight: 41, fontWeight: '800' },
   heading: { ...numeric, color: colors.text, fontSize: 21, fontWeight: '800', lineHeight: 28 },
   subtitle: { ...numeric, color: colors.text, fontSize: 16, fontWeight: '700' },
@@ -19,7 +19,7 @@ export const ui = StyleSheet.create({
   label: { ...numeric, color: colors.muted, fontSize: 12, lineHeight: 18, fontWeight: '700' },
   accent: { ...numeric, color: colors.accent, fontSize: 14, fontWeight: '800' },
   warning: { ...numeric, color: colors.warning, fontSize: 14, lineHeight: 21 },
-  card: { padding: 16, gap: 10, borderRadius: 20, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.panel },
+  card: { padding: 18, gap: 12, borderRadius: 20, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.panel },
   row: { flexDirection: 'row', alignItems: 'center', gap: 8 },
   wrap: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 8 },
   input: {

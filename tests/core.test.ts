@@ -282,6 +282,20 @@ describeSqlite('FitLog SQLite CRUD', () => {
     expect(sql.prepare('SELECT COUNT(*) AS n FROM set_logs').get()?.n).toBe(0);
   });
 
+  test('keeps bodyweight history as reps without zero kilogram capacity', async () => {
+    const [day] = DEFAULT_PLAN.days;
+    const session = await db.startWorkout(DEFAULT_PLAN.plan_id, day.day_id);
+    const exercise = session.exercises[0];
+    exercise.load_basis = '自重';
+    exercise.load_type = 'bodyweight';
+    const working = exercise.sets.find(({ log }) => log.set_type === '工作组')!;
+    Object.assign(working.log, { completed: true, actual_reps: 12, actual_weight_kg: null, load_type: 'bodyweight' });
+    session.ended_at = new Date().toISOString();
+    await db.saveWorkoutSession(session);
+    const [history] = await db.listWorkoutHistory();
+    expect(history).toMatchObject({ bodyweightReps: 12, bodyweightSets: 1, volumeKg: 0, bodyweightPlusVolumeKg: 0 });
+  });
+
   test('edits and deletes custom exercises in SQLite and a connected fallback store', async () => {
     const copy = new Map<string, { id: string }>();
     globalThis.__FITLOG_EXERCISE_STORE__ = {

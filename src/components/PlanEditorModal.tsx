@@ -163,7 +163,7 @@ export function PlanEditorModal({ existing, onClose, onSaved, isActive }: {
       ...day,
       exercises: [...day.exercises, { key, edits: {}, exercise: {
         order: day.exercises.length + 1, exercise_id: definition.id, name: definition.name,
-        grip: definition.default_grip, mode: '常规', load_basis: definition.default_load_basis,
+        grip: definition.default_grip, mode: '常规', load_basis: definition.default_load_basis, load_type: definition.default_load_type,
         recommended_rest_sec: definition.default_rest_sec, cues: definition.cues.join('；'), warmup_sets: [],
         working_sets: Array.from({ length: 3 }, (_, index) => ({
           set_index: index + 1, target_reps: null, target_reps_range: [8, 12], target_weight_kg: null,

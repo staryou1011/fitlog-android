@@ -2,7 +2,7 @@ import { toByteArray } from 'base64-js';
 import {
   clearDashboardCache, getDashboardSource, getDashboardSyncInfo, saveDashboardFeed, saveDashboardSource,
 } from '../db/database';
-import type { DashboardFeedV1, DashboardSource } from '../types/dashboardFeed';
+import type { DashboardFeed, DashboardSource } from '../types/dashboardFeed';
 import { MAX_FEED_SIZE, parseDashboardFeed, readFeedJson, validateDashboardFeed } from './dashboardFeedSchema';
 
 export { parseDashboardFeed } from './dashboardFeedSchema';
@@ -52,7 +52,7 @@ function normalizeSource(source: DashboardSource): DashboardSource {
   };
 }
 
-function decodeGithubContents(text: string): DashboardFeedV1 {
+function decodeGithubContents(text: string): DashboardFeed {
   const payload = readFeedJson(text);
   if (payload && typeof payload === 'object' && 'encoding' in payload && payload.encoding === 'base64' && 'content' in payload
     && !('schema_version' in payload)) {

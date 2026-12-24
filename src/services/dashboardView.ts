@@ -1,5 +1,5 @@
 import type { getDashboardDayWorkouts, WorkoutSession } from '../db/database';
-import type { DashboardExercise, DashboardNutrition, DashboardTraining, NutritionTotals } from '../types/dashboardFeed';
+import type { ActualTraining, DashboardExercise, DashboardNutrition, DashboardTraining, NutritionTotals } from '../types/dashboardFeed';
 import type { PlanDay, PlanExercise, PlanSetTemplate } from '../types/workout';
 
 function setSummary(sets: PlanSetTemplate[]) {
@@ -76,6 +76,17 @@ export function calendarTraining(feed: DashboardTraining | null | undefined, wor
   const active = workouts.some(({ ended_at }) => !ended_at);
   const completed = workouts.some(({ ended_at }) => Boolean(ended_at)) || feed?.status === 'completed';
   return { type: feed?.day_type ?? workouts[0]?.day_type, active, completed };
+}
+
+export function mergeActualTraining(feed: ActualTraining | null | undefined, sessions: WorkoutSession[]) {
+  const active = sessions.find((session) => !session.ended_at) ?? null;
+  const completed = sessions.filter((session) => Boolean(session.ended_at));
+  return {
+    feed,
+    active,
+    pendingLocal: feed?.has_workout ? [] : completed,
+    authoritative: Boolean(feed?.has_workout),
+  };
 }
 
 export const nutrientKeys = ['kcal', 'protein_g', 'carbs_g', 'fat_g'] as const;

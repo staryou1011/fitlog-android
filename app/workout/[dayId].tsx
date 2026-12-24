@@ -19,7 +19,7 @@ import { cancelRestNotification, requestRestNotifications, useRestTimer } from '
 import { shareWorkoutLog } from '../../src/services/logExport';
 import { correctRest, recordRest, startRest } from '../../src/services/restTimer';
 import {
-  CARDIO_INTENSITIES, LIFT_MODES, LOAD_BASES, type CardioIntensity, type LoadBasis,
+  CARDIO_INTENSITIES, LIFT_MODES, LOAD_BASES, type CardioIntensity, type LoadBasis, type LoadType,
   type LoggedCardioV1, type LoggedSetV1, type PlanExerciseAlternative, type SetType,
 } from '../../src/types/workout';
 
@@ -41,11 +41,32 @@ function readNumber(input: string, max: number, whole = false): number | null {
   return result;
 }
 
-function NumberField({ label, value, onValue, max, whole = false }: {
-  label: string; value: number | null; onValue: (value: number | null) => void; max: number; whole?: boolean;
+function NumberField({ label, value, onValue, max, whole = false, onInvalid }: {
+  label: string; value: number | null; onValue: (value: number | null) => void; max: number; whole?: boolean; onInvalid?: (invalid: boolean) => void;
 }) {
   const [draft, setDraft] = useState<string | null>(null);
   const [invalid, setInvalid] = useState(false);
+  const [focused, setFocused] = useState(false);
+  const lastEmittedValue = useRef<number | null | undefined>(undefined);
+  useEffect(() => {
+    if (!focused) return;
+    let draftValue: number | null | undefined;
+    if (draft === null) draftValue = undefined;
+    else {
+      try { draftValue = readNumber(draft, max, whole); }
+      catch { draftValue = undefined; }
+    }
+    const draftMatchesExternal = draft !== null && Object.is(draftValue, value);
+    const wasEmittedByThisField = Object.is(lastEmittedValue.current, value);
+    if (draftMatchesExternal || wasEmittedByThisField) {
+      lastEmittedValue.current = undefined;
+      return;
+    }
+    setDraft(value === null ? '' : String(value));
+    setInvalid(false);
+    onInvalid?.(false);
+  }, [focused, value]);
+  useEffect(() => () => onInvalid?.(false), [onInvalid]);
   return (
     <TextInput
       accessibilityLabel={label}
@@ -55,16 +76,21 @@ function NumberField({ label, value, onValue, max, whole = false }: {
       onChangeText={(text) => {
         setDraft(text);
         try {
-          onValue(readNumber(text, max, whole));
-          setInvalid(false);
+          const next = readNumber(text, max, whole);
+          lastEmittedValue.current = next;
+          onValue(next);
+          setInvalid(false); onInvalid?.(false);
         } catch {
-          setInvalid(true);
+          lastEmittedValue.current = undefined;
+          setInvalid(true); onInvalid?.(true);
         }
       }}
-      onBlur={() => { setDraft(null); setInvalid(false); }}
+      onFocus={() => setFocused(true)}
+      onBlur={() => { lastEmittedValue.current = undefined; setFocused(false); setDraft(null); setInvalid(false); onInvalid?.(false); }}
       style={[ui.input, styles.number, invalid && styles.invalid]}
     />
   );
+
 }
 
 function updateSet(session: WorkoutSession, key: string, patch: Partial<LoggedSetV1>): WorkoutSession {
@@ -102,6 +128,14 @@ function plannedText({ template }: SessionSet) {
   return `计划 ${template.target_weight_kg ?? '—'} kg × ${reps} 次`;
 }
 
+function displayLoadType(set: SessionSet): LoadType {
+  return set.log.load_type ?? 'weighted';
+}
+
+function loadTypeLabel(value: LoadType) {
+  return value === 'weighted' ? '负重' : value === 'bodyweight' ? '自重' : '自重+';
+}
+
 function SetRow({ set, expanded, select, patch, start, complete, editRest, remove, rowRef }: {
   set: SessionSet; expanded: boolean; select: () => void;
   patch: (patch: Partial<LoggedSetV1>) => void; start: () => void; complete: () => void; editRest: () => void;
@@ -109,8 +143,16 @@ function SetRow({ set, expanded, select, patch, start, complete, editRest, remov
   rowRef: (view: View | null) => void;
 }) {
   const { log } = set;
+  const [invalidLoad, setInvalidLoad] = useState(false);
+  const [invalidReps, setInvalidReps] = useState(false);
+  const invalidInput = invalidLoad || invalidReps;
   const untouched = !log.completed && !log.skipped_reason;
+  const loadType = displayLoadType(set);
+  useEffect(() => {
+    if (loadType === 'bodyweight') setInvalidLoad(false);
+  }, [loadType]);
   const weight = log.actual_weight_kg ?? (untouched ? log.planned_weight_kg : null);
+  const extraLoad = log.extra_load_kg ?? null;
   const reps = log.actual_reps ?? (untouched ? log.planned_reps : null);
 
   return (
@@ -121,19 +163,23 @@ function SetRow({ set, expanded, select, patch, start, complete, editRest, remov
           <Text style={log.set_type === '热身' ? styles.warmup : ui.label}>{log.set_type === '热身' ? '热身' : '工作'}</Text>
         </View>
         {log.skipped_reason ? <Text style={[ui.muted, ui.fill]}>已跳过</Text> : <>
-          <NumberField label={`第 ${log.set_index} 组实做重量 kg`} value={weight} max={600}
-            onValue={(actual_weight_kg) => patch({ actual_weight_kg })} />
+          {loadType === 'weighted' && <NumberField label={`第 ${log.set_index} 组实做重量 kg`} value={weight} max={600}
+            onValue={(actual_weight_kg) => patch({ actual_weight_kg })} onInvalid={setInvalidLoad} />}
+          {loadType === 'bodyweight' && <Badge tone="info">自重</Badge>}
+          {loadType === 'bodyweight_plus' && <NumberField label={`第 ${log.set_index} 组实做附加负重 kg`} value={extraLoad} max={600}
+            onValue={(value) => patch({ extra_load_kg: value, actual_weight_kg: value })} onInvalid={setInvalidLoad} />}
           <NumberField label={`第 ${log.set_index} 组实做次数`} value={reps} max={500} whole
-            onValue={(actual_reps) => patch({ actual_reps })} />
+            onValue={(actual_reps) => patch({ actual_reps })} onInvalid={setInvalidReps} />
           {untouched
-            ? <Action primary icon="check" onPress={complete} label={`完成${log.set_type} ${log.set_index}`} style={styles.setAction} />
+            ? <Action primary icon="check" onPress={() => { if (invalidInput) return; complete(); }} label={`完成${log.set_type} ${log.set_index}`} style={styles.setAction} />
             : <View style={styles.doneIcon}><Text style={ui.accent}>✓</Text></View>}
         </>}
         <Action danger icon="trash-can-outline" label={`删除${log.set_type} ${log.set_index}`}
           onPress={remove} style={styles.setAction} />
       </View>
+      {invalidInput && <Text style={ui.warning}>请先修正无效输入后再完成</Text>}
       <View style={styles.setLine}>
-        <Text style={[ui.muted, ui.fill]}>{plannedText(set)}</Text>
+        <Text style={[ui.muted, ui.fill]}>{loadType === 'bodyweight' ? '计划自重' : loadType === 'bodyweight_plus' ? '计划自重+' : plannedText(set)}</Text>
         <Action pill selected={expanded} icon={expanded ? 'chevron-up' : 'chevron-down'} onPress={select}>
           {log.rir !== null ? `RIR ${log.rir === 4 ? '4+' : log.rir}` : 'RIR'} / {log.form_stable === null ? '稳定度' : log.form_stable ? '稳定' : '不稳'}
         </Action>
@@ -148,12 +194,28 @@ function SetRow({ set, expanded, select, patch, start, complete, editRest, remov
             </>
           ) : (
             <>
+              <Text style={ui.muted}>切换负重模式</Text>
               <View style={ui.wrap}>
-                {[-2.5, -1.25, 1.25, 2.5].map((step) => (
+                {(['weighted', 'bodyweight', 'bodyweight_plus'] as LoadType[]).map((value) => (
+                  <Action key={value} pill selected={loadType === value} onPress={() => {
+                    if (value === 'bodyweight') setInvalidLoad(false);
+                    patch({
+                      load_type: value,
+                      extra_load_kg: value === 'bodyweight_plus' ? (log.extra_load_kg ?? null) : null,
+                      actual_weight_kg: value === 'weighted'
+                        ? (log.actual_weight_kg ?? log.planned_weight_kg)
+                        : value === 'bodyweight_plus' ? (log.extra_load_kg ?? null) : null,
+                    });
+                  }}>{loadTypeLabel(value)}</Action>
+                ))}
+              </View>
+              <View style={ui.wrap}>
+                {loadType !== 'bodyweight' && [-2.5, -1.25, 1.25, 2.5].map((step) => (
                   <View style={ui.fill} key={step}>
-                    <Action onPress={() => patch({
-                      actual_weight_kg: Math.min(600, Math.max(0, Math.round(((weight ?? 0) + step) * 100) / 100)),
-                    })}>{step > 0 ? '+' : ''}{step}</Action>
+                    <Action onPress={() => {
+                      const value = Math.min(600, Math.max(0, Math.round((((loadType === 'bodyweight_plus' ? extraLoad : weight) ?? 0) + step) * 100) / 100));
+                      patch(loadType === 'bodyweight_plus' ? { extra_load_kg: value, actual_weight_kg: value } : { actual_weight_kg: value });
+                    }}>{step > 0 ? '+' : ''}{step}</Action>
                   </View>
                 ))}
               </View>
@@ -302,6 +364,14 @@ export default function WorkoutScreen() {
   const scroll = useRef<ScrollView>(null);
   const content = useRef<View>(null);
   const rows = useRef(new Map<string, View>());
+  const draftSaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => () => {
+    if (!draftSaveTimer.current) return;
+    clearTimeout(draftSaveTimer.current);
+    draftSaveTimer.current = null;
+    if (current.current) persist(current.current);
+  }, []);
 
   useEffect(() => {
     let live = true;
@@ -330,11 +400,7 @@ export default function WorkoutScreen() {
     return () => { void wake.then(() => deactivateKeepAwake(tag)).catch(() => {}); };
   }, [keepAwake, session?.session_id, Boolean(session?.ended_at)]);
 
-  function commit(next: WorkoutSession) {
-    if (finishLock.current) return;
-    const previous = current.current;
-    current.current = next;
-    setSession(next);
+  function persist(next: WorkoutSession) {
     void saveWorkoutSession(next).then(() => {
       if (current.current === next) setFailedSave(false);
     }, (reason) => {
@@ -343,13 +409,31 @@ export default function WorkoutScreen() {
         setError(errorMessage(reason));
       }
     });
+  }
+
+  function commit(next: WorkoutSession, draft = false) {
+    if (finishLock.current) return;
+    const previous = current.current;
+    current.current = next;
+    setSession(next);
+    if (draft) {
+      if (draftSaveTimer.current) clearTimeout(draftSaveTimer.current);
+      draftSaveTimer.current = setTimeout(() => {
+        draftSaveTimer.current = null;
+        if (current.current === next) persist(next);
+      }, 350);
+    } else {
+      if (draftSaveTimer.current) clearTimeout(draftSaveTimer.current);
+      draftSaveTimer.current = null;
+      persist(next);
+    }
     if (previous?.activeRest && previous.activeRest.startedAt !== next.activeRest?.startedAt) {
       void cancelRestNotification(previous.session_id, previous.activeRest).catch(() => {});
     }
   }
 
   function patch(key: string, patchData: Partial<LoggedSetV1>) {
-    if (current.current) commit(updateSet(current.current, key, patchData));
+    if (current.current) commit(updateSet(current.current, key, patchData), true);
   }
 
   function startOrComplete(key: string, complete: boolean) {
@@ -370,10 +454,17 @@ export default function WorkoutScreen() {
     } : {};
 
     if (complete) {
+      const loadType = log.load_type ?? exercise.load_type
+        ?? (exercise.load_basis === '自重' ? 'bodyweight' : exercise.load_basis === '外加负重' ? 'bodyweight_plus' : 'weighted');
+      const actualWeight = loadType === 'bodyweight'
+        ? null
+        : loadType === 'bodyweight_plus'
+          ? (log.extra_load_kg ?? null)
+          : (log.actual_weight_kg ?? log.planned_weight_kg);
       Object.assign(changes, {
         completed: true,
         completed_at: new Date(now).toISOString(),
-        actual_weight_kg: log.actual_weight_kg ?? log.planned_weight_kg,
+        actual_weight_kg: actualWeight,
         actual_reps: log.actual_reps ?? log.planned_reps,
       });
     }
@@ -413,7 +504,7 @@ export default function WorkoutScreen() {
       const index = sameType.reduce((max, set) => Math.max(max, set.log.set_index), 0) + 1;
       const set = createSessionSet(`${key}:${type}:${index}`, type, {
         set_index: index, target_weight_kg: null, target_reps: null,
-      });
+      }, exercise.load_type);
       setSelected(set.key);
       return { ...exercise, sets: [...exercise.sets, set] };
     });
@@ -502,7 +593,8 @@ export default function WorkoutScreen() {
     const replacement = createSessionExercise(choice ? {
       ...original, exercise_id: choice.exercise_id, name: choice.name,
       grip: definition?.default_grip ?? '不适用', mode: '常规',
-      load_basis: choice.load_basis, recommended_rest_sec: choice.recommended_rest_sec ?? original.recommended_rest_sec,
+      load_basis: choice.load_basis, load_type: choice.load_type ?? definition?.default_load_type,
+      recommended_rest_sec: choice.recommended_rest_sec ?? original.recommended_rest_sec,
       cues: choice.reason ?? definition?.cues.join('；') ?? null, warmup_sets: [],
       working_sets: Array.from({ length: choice.target_sets ?? original.working_sets.length }, (_, index) => ({
         set_index: index + 1, target_weight_kg: null, target_reps: null, target_reps_range: choice.target_reps_range,
@@ -539,6 +631,7 @@ export default function WorkoutScreen() {
       exercise_id: definition.id,
       name: definition.name,
       load_basis: definition.default_load_basis,
+      load_type: definition.default_load_type,
       recommended_rest_sec: definition.default_rest_sec,
       target_sets: Math.min(20, Math.max(1, item.original.working_sets.length)),
     }, definition);
@@ -546,13 +639,14 @@ export default function WorkoutScreen() {
 
   function addExercise(definition: {
     id: string; name: string; default_load_basis: LoadBasis; default_rest_sec: number;
-    default_grip?: SessionExercise['grip']; cues?: string[];
+    default_load_type?: LoadType; default_grip?: SessionExercise['grip']; cues?: string[];
   }) {
     const active = current.current;
     if (!active || !definition.name.trim()) return;
     const exercise = createSessionExercise({
       order: active.exercises.length + 1, exercise_id: definition.id, name: definition.name.trim(),
       grip: definition.default_grip ?? '不适用', mode: '常规', load_basis: definition.default_load_basis,
+      load_type: definition.default_load_type,
       recommended_rest_sec: definition.default_rest_sec, cues: definition.cues?.join('；'),
       warmup_sets: [], working_sets: [{ set_index: 1, target_weight_kg: null, target_reps: null }],
     }, `exercise:${Date.now()}:${active.exercises.length}`);
@@ -591,6 +685,8 @@ export default function WorkoutScreen() {
     setFinishing(true);
     setError('');
     try {
+      if (draftSaveTimer.current) clearTimeout(draftSaveTimer.current);
+      draftSaveTimer.current = null;
       if (!active.ended_at) {
         const activities: LoggedCardioV1[] = cardio.map((draft, index) => {
           const duration = readNumber(draft.minutes, 1440);
@@ -681,7 +777,9 @@ export default function WorkoutScreen() {
                     </View>
                     <View style={ui.wrap}>
                       {definition && <Badge>{definition.muscle_group}</Badge>}
-                      <Badge>{exercise.load_basis}</Badge>
+                      <Badge tone={exercise.load_type === 'bodyweight' ? 'info' : exercise.load_type === 'bodyweight_plus' ? 'warning' : 'neutral'}>
+                        {exercise.load_type === 'bodyweight' ? '自重' : exercise.load_type === 'bodyweight_plus' ? '自重+' : exercise.load_basis}
+                      </Badge>
                       {exercise.grip !== '不适用' && <Badge>{exercise.grip}</Badge>}
                       {exercise.original.optional && <Badge>选做</Badge>}
                       <Badge tone="info" icon="timer-outline">{exercise.recommendedRestSec}s</Badge>
@@ -689,7 +787,7 @@ export default function WorkoutScreen() {
                     </View>
                     {total > 0 && <View style={styles.columnLabels}>
                       <Text style={[ui.label, styles.columnIndex]}>组</Text>
-                      <Text style={[ui.label, styles.columnField]}>重量 kg</Text>
+                      <Text style={[ui.label, styles.columnField]}>{exercise.load_type === 'bodyweight' || exercise.load_type === 'bodyweight_plus' ? '负重 / 模式' : '重量 kg'}</Text>
                       <Text style={[ui.label, styles.columnField]}>次数</Text>
                       <View style={styles.columnActions} />
                     </View>}
@@ -773,7 +871,7 @@ export default function WorkoutScreen() {
           <Action primary disabled={!exerciseName.trim()}
             onPress={() => addExercise({
               id: `manual:${exerciseName.trim().toLowerCase()}`, name: exerciseName,
-              default_load_basis: basis, default_rest_sec: 90,
+              default_load_basis: basis, default_load_type: basis === '自重' ? 'bodyweight' : basis === '外加负重' ? 'bodyweight_plus' : 'weighted', default_rest_sec: 90,
             })}>添加到训练</Action>
         </SheetView>
       )}

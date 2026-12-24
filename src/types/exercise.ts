@@ -18,6 +18,8 @@ export type LoadBasis =
   | '自重'
   | '助力';
 
+export type LoadType = 'weighted' | 'bodyweight' | 'bodyweight_plus';
+
 /** 与 `src/types/workout.ts` 的 MuscleGroup 保持一致 */
 export type MuscleGroup =
   | '胸'
@@ -107,6 +109,7 @@ export interface ExerciseDefinition {
   secondary_muscles: MuscleGroup[];
   equipment: EquipmentType;
   default_load_basis: LoadBasis;
+  default_load_type?: LoadType;
   /** 默认握距口径（无握距概念的动作填 '不适用'） */
   default_grip: GripType;
   default_rest_sec: number;
@@ -128,6 +131,7 @@ export interface CustomExerciseInput {
   secondary_muscles?: MuscleGroup[];
   equipment: EquipmentType;
   default_load_basis?: LoadBasis;
+  default_load_type?: LoadType;
   default_grip?: GripType;
   default_rest_sec?: number;
   cues?: string[];

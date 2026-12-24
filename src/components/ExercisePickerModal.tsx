@@ -11,7 +11,7 @@ import { hasExerciseMedia } from '../data/exerciseMediaMap';
 import { deleteCustomExercise, listCustomExercises, saveCustomExercise } from '../db/database';
 import { Action, Badge, colors, confirmDelete, errorMessage, tap, ui } from '../theme/theme';
 import type { EquipmentType, ExerciseDefinition, MuscleGroup } from '../types/exercise';
-import { EQUIPMENT_TYPES, LOAD_BASES, MUSCLE_GROUPS } from '../types/workout';
+import { EQUIPMENT_TYPES, LOAD_BASES, MUSCLE_GROUPS, type LoadType } from '../types/workout';
 
 const backupDirectory = FileSystem.documentDirectory && `${FileSystem.documentDirectory}fitlog-exercises/`;
 const backupName = (id: string) => `${encodeURIComponent(id)}.json`;
@@ -155,6 +155,7 @@ function ExerciseEditor({ exercise, busy, onSave }: {
   const [muscle, setMuscle] = useState<MuscleGroup>(exercise?.muscle_group ?? '胸');
   const [equipment, setEquipment] = useState<EquipmentType>(exercise?.equipment ?? '杠铃');
   const [basis, setBasis] = useState(exercise?.default_load_basis ?? '杠铃总重');
+  const [loadType, setLoadType] = useState<LoadType>(exercise?.default_load_type ?? (basis === '自重' ? 'bodyweight' : basis === '外加负重' ? 'bodyweight_plus' : 'weighted'));
   const [cues, setCues] = useState(exercise?.cues.join('\n') ?? '');
   const [photo, setPhoto] = useState(exercise?.custom_photo_uri ?? null);
   const [error, setError] = useState('');
@@ -180,7 +181,7 @@ function ExerciseEditor({ exercise, busy, onSave }: {
   function submit() {
     try {
       onSave(createCustomExerciseDraft({
-        ...exercise, name, muscle_group: muscle, equipment, default_load_basis: basis,
+        ...exercise, name, muscle_group: muscle, equipment, default_load_basis: basis, default_load_type: loadType,
         english_name: exercise?.english_name === exercise?.name ? undefined : exercise?.english_name,
         illustration_key: undefined,
         default_grip: equipment === exercise?.equipment ? exercise.default_grip : undefined,
@@ -206,12 +207,27 @@ function ExerciseEditor({ exercise, busy, onSave }: {
         <View style={ui.wrap}>
           {EQUIPMENT_TYPES.map((item) => <Action pill key={item} selected={equipment === item} onPress={() => {
             setEquipment(item);
-            setBasis(createCustomExerciseDraft({ name: '动作', muscle_group: muscle, equipment: item }).default_load_basis);
+            const draft = createCustomExerciseDraft({ name: '动作', muscle_group: muscle, equipment: item });
+            setBasis(draft.default_load_basis);
+            setLoadType(draft.default_load_type ?? 'weighted');
           }}>{item}</Action>)}
+        </View>
+        <Text style={ui.label}>默认负重模式</Text>
+        <View style={ui.wrap}>
+          {([['weighted', '负重'], ['bodyweight', '自重'], ['bodyweight_plus', '自重+']] as const).map(([value, label]) => (
+            <Action pill key={value} selected={loadType === value} onPress={() => {
+              setLoadType(value);
+              if (value === 'bodyweight') setBasis('自重');
+              if (value === 'bodyweight_plus') setBasis('外加负重');
+            }}>{label}</Action>
+          ))}
         </View>
         <Text style={ui.label}>默认负重口径</Text>
         <View style={ui.wrap}>
-          {LOAD_BASES.map((item) => <Action pill key={item} selected={basis === item} onPress={() => setBasis(item)}>{item}</Action>)}
+          {LOAD_BASES.map((item) => <Action pill key={item} selected={basis === item} onPress={() => {
+            setBasis(item);
+            setLoadType(item === '自重' ? 'bodyweight' : item === '外加负重' ? 'bodyweight_plus' : 'weighted');
+          }}>{item}</Action>)}
         </View>
       </View>
       <View style={ui.card}>

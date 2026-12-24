@@ -7,6 +7,7 @@ import type {
   GripType,
   IllustrationPoseKey,
   LoadBasis,
+  LoadType,
   MuscleGroup,
 } from '../types/exercise';
 
@@ -221,6 +222,13 @@ function inferLoadBasis(equipment: EquipmentType): LoadBasis {
   }
 }
 
+function inferLoadType(loadBasis: LoadBasis, equipment: EquipmentType): LoadType {
+  if (loadBasis === '自重') return 'bodyweight';
+  if (loadBasis === '外加负重') return 'bodyweight_plus';
+  if (equipment === '自重' || equipment === '单杠/双杠') return 'bodyweight';
+  return 'weighted';
+}
+
 function inferGripType(equipment: EquipmentType): GripType {
   switch (equipment) {
     case '杠铃':
@@ -306,6 +314,7 @@ export function createCustomExerciseDraft(
     secondary_muscles: secondaryMuscles,
     equipment,
     default_load_basis: input.default_load_basis ?? inferLoadBasis(equipment),
+    default_load_type: input.default_load_type ?? inferLoadType(input.default_load_basis ?? inferLoadBasis(equipment), equipment),
     default_grip: input.default_grip ?? inferGripType(equipment),
     default_rest_sec: restSec,
     cues,

@@ -106,9 +106,9 @@ export function DashboardSyncModal({ visible, onClose }: { visible: boolean; onC
             </View>
             {source.mode === 'url' ? <Field label="同步地址" hint="HTTPS 或局域网 HTTP" value={source.url}
               editable={!disabled} onChangeText={(url) => editSource({ url })} /> : <>
-              <Field label="GitHub 仓库" hint="owner/repo" value={source.repo}
+              <Field label="GitHub 仓库" hint="owner/fitlog-data（私有仓需 Token）" value={source.repo}
                 editable={!disabled} onChangeText={(repo) => editSource({ repo })} />
-              <Field label="分支" hint="留空使用默认分支" value={source.branch}
+              <Field label="分支" hint="main" value={source.branch}
                 editable={!disabled} onChangeText={(branch) => editSource({ branch })} />
               <Field label="文件路径" hint="dashboard-feed.json" value={source.path}
                 editable={!disabled} onChangeText={(path) => editSource({ path })} />
