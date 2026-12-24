@@ -1,7 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Animated, Image, Pressable, StyleSheet, Text, View } from 'react-native';
-import type { ImageSourcePropType, StyleProp, ViewStyle } from 'react-native';
-import { getExerciseMedia } from '../data/exerciseMediaMap';
+import { Alert, Animated, Image, Linking, Pressable, StyleSheet, Text, View } from 'react-native';
+import type { StyleProp, ViewStyle } from 'react-native';
+import { BUILTIN_EXERCISE_MEDIA_CREDITS, getExerciseMedia } from '../data/exerciseMediaMap';
+import type { ExerciseMediaEntry } from '../data/exerciseMediaMap';
 import type { ExerciseDefinition, IllustrationPoseKey, MuscleGroup } from '../types/exercise';
 
 export { ILLUSTRATION_POSE_KEYS } from '../types/exercise';
@@ -37,10 +38,39 @@ export interface ExerciseIllustrationProps {
   onPoseChange?: (pose: 'start' | 'end') => void;
 }
 
-const PHASES = [
-  { label: '起始', pose: 'start' },
-  { label: '发力', pose: 'end' },
-] as const;
+function phaseLabel(index: number, frameCount: number) {
+  if (index === 0) return '起始';
+  if (index === frameCount - 1) return '发力';
+  return frameCount === 3 ? '过渡' : `过渡 ${index}`;
+}
+
+function openArtworkLink(url: string) {
+  Linking.openURL(url).catch(() => Alert.alert('无法打开链接', url));
+}
+
+function ArtworkCredit() {
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel="图源与许可，Bryl Lim、Everkinetic，CC BY-SA 4.0"
+      hitSlop={4}
+      onPress={() => {
+        Alert.alert(
+          '动作示范图',
+          '图稿来自 Bryl Lim 的 Workout Guide，其中部分改编自 Everkinetic。FitLog 选取并调整了帧顺序，转换为统一浅底的 PNG。图稿沿用 CC BY-SA 4.0。',
+          [
+            { text: '关闭', style: 'cancel' },
+            { text: '许可', onPress: () => openArtworkLink('https://creativecommons.org/licenses/by-sa/4.0/') },
+            { text: '图源', onPress: () => openArtworkLink(BUILTIN_EXERCISE_MEDIA_CREDITS) },
+          ],
+        );
+      }}
+      style={styles.creditButton}
+    >
+      <Text style={styles.controlText}>CC</Text>
+    </Pressable>
+  );
+}
 
 function DemoFrames({
   frames,
@@ -50,7 +80,7 @@ function DemoFrames({
   highlightColor,
   onPoseChange,
 }: {
-  frames: [ImageSourcePropType, ImageSourcePropType];
+  frames: ExerciseMediaEntry['frames'];
   name: string;
   autoPlay: boolean;
   showControls: boolean;
@@ -59,8 +89,9 @@ function DemoFrames({
 }) {
   const [phase, setPhase] = useState(0);
   const [playing, setPlaying] = useState(autoPlay);
-  const [opacity] = useState(() => new Animated.Value(0));
+  const [opacity] = useState(() => new Animated.Value(1));
   const onPoseChangeRef = useRef(onPoseChange);
+  const frameCount = frames.length;
 
   useEffect(() => {
     onPoseChangeRef.current = onPoseChange;
@@ -72,66 +103,78 @@ function DemoFrames({
 
   useEffect(() => {
     if (!playing) return;
-    const timer = setInterval(() => setPhase((current) => 1 - current), 1400);
+    const timer = setInterval(() => setPhase((current) => (current + 1) % frameCount), 1400);
     return () => clearInterval(timer);
-  }, [playing]);
+  }, [frameCount, playing]);
 
   useEffect(() => {
-    onPoseChangeRef.current?.(PHASES[phase].pose);
+    if (phase === 0) onPoseChangeRef.current?.('start');
+    if (phase === frameCount - 1) onPoseChangeRef.current?.('end');
+    opacity.setValue(phase === 0 ? 1 : 0.72);
     const transition = Animated.timing(opacity, {
-      toValue: phase,
-      duration: 220,
+      toValue: 1,
+      duration: 170,
       useNativeDriver: true,
     });
     transition.start();
     return () => transition.stop();
-  }, [opacity, phase]);
+  }, [frameCount, opacity, phase]);
 
   return (
     <>
       <View
         accessible
         accessibilityRole="image"
-        accessibilityLabel={`${name} · ${PHASES[phase].label}姿势`}
-        style={StyleSheet.absoluteFill}
+        accessibilityLabel={`${name} · ${phaseLabel(phase, frameCount)}姿势`}
+        style={styles.artworkStage}
       >
-        <Image source={frames[0]} resizeMode="cover" fadeDuration={0} style={styles.photo} />
-        <Animated.Image source={frames[1]} resizeMode="cover" fadeDuration={0} style={[styles.photo, { opacity }]} />
+        <Animated.Image
+          source={frames[phase]}
+          resizeMode="contain"
+          fadeDuration={0}
+          style={[styles.photo, { opacity }]}
+        />
       </View>
-      {showControls && (
-        <View style={styles.controls}>
-          <View style={styles.segment}>
-            {PHASES.map(({ label, pose }, index) => (
-              <Pressable
-                key={pose}
-                accessibilityRole="button"
-                accessibilityLabel={`显示${label}姿势`}
-                accessibilityState={{ selected: phase === index }}
-                onPress={() => {
-                  setPlaying(false);
-                  setPhase(index);
-                }}
-                style={[
-                  styles.phaseButton,
-                  phase === index && styles.selectedPhase,
-                  phase === index && highlightColor && { borderColor: highlightColor },
-                ]}
-              >
-                <Text style={styles.controlText}>{label}</Text>
-              </Pressable>
-            ))}
-          </View>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={playing ? '暂停动作演示' : '播放动作演示'}
-            hitSlop={4}
-            onPress={() => setPlaying((current) => !current)}
-            style={styles.playButton}
-          >
-            <Text style={styles.controlText}>{playing ? 'Ⅱ' : '▶'}</Text>
-          </Pressable>
-        </View>
-      )}
+      <View style={styles.controls}>
+        {showControls && (
+          <>
+            <View style={styles.segment}>
+              {frames.map((_, index) => {
+                const label = phaseLabel(index, frameCount);
+                return (
+                  <Pressable
+                    key={index}
+                    accessibilityRole="button"
+                    accessibilityLabel={`显示${label}姿势`}
+                    accessibilityState={{ selected: phase === index }}
+                    onPress={() => {
+                      setPlaying(false);
+                      setPhase(index);
+                    }}
+                    style={[
+                      styles.phaseButton,
+                      phase === index && styles.selectedPhase,
+                      phase === index && highlightColor && { borderColor: highlightColor },
+                    ]}
+                  >
+                    <Text numberOfLines={1} style={styles.controlText}>{label}</Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={playing ? '暂停动作演示' : '播放动作演示'}
+              hitSlop={3}
+              onPress={() => setPlaying((current) => !current)}
+              style={styles.playButton}
+            >
+              <Text style={styles.controlText}>{playing ? 'Ⅱ' : '▶'}</Text>
+            </Pressable>
+          </>
+        )}
+        <ArtworkCredit />
+      </View>
     </>
   );
 }
@@ -174,14 +217,14 @@ export function ExerciseIllustration({
     );
   }
 
-  const [start, end] = media.frames;
-  const showDemo = !compact && end != null;
+  const thumbnail = compact || (!autoPlay && !(showControls ?? showToggle));
+  const showDemo = !thumbnail && media.frames.length > 1;
   return (
-    <View style={[styles.container, dimensions, style]}>
+    <View style={[styles.container, styles.artworkCanvas, dimensions, style]}>
       {showDemo ? (
         <DemoFrames
           key={exercise?.id}
-          frames={[start, end]}
+          frames={media.frames}
           name={name}
           autoPlay={autoPlay}
           showControls={showControls ?? showToggle}
@@ -189,9 +232,14 @@ export function ExerciseIllustration({
           onPoseChange={onPoseChange}
         />
       ) : (
-        <Image source={start} resizeMode="cover" style={styles.photo} accessibilityLabel={`${name} · 起始姿势`} />
+        <>
+          <View style={styles.artworkStage}>
+            <Image source={media.frames[0]} resizeMode="contain" style={styles.photo} accessibilityLabel={`${name} · 动作示范`} />
+          </View>
+          {!thumbnail && <View style={styles.controls}><ArtworkCredit /></View>}
+        </>
       )}
-      {!compact && showMuscleBadge && muscleGroup && (
+      {!thumbnail && showMuscleBadge && muscleGroup && (
         <View style={styles.muscleBadge} pointerEvents="none">
           <View style={[styles.badgeDot, { backgroundColor: highlightColor ?? MUSCLE_HIGHLIGHT_COLORS[muscleGroup] }]} />
           <Text style={styles.labelText}>{muscleGroup}</Text>
@@ -210,20 +258,21 @@ const styles = StyleSheet.create({
     borderColor: '#465160',
     backgroundColor: '#131B27',
   },
+  artworkCanvas: { backgroundColor: '#F7F5F0', borderColor: '#B9B8B2' },
+  artworkStage: { flex: 1, marginHorizontal: 3, marginTop: 3 },
   photo: {
     ...StyleSheet.absoluteFillObject,
     width: '100%',
     height: '100%',
   },
   controls: {
-    position: 'absolute',
-    bottom: 5,
-    left: 5,
-    right: 5,
+    minHeight: 28,
+    paddingHorizontal: 3,
+    paddingBottom: 3,
     flexDirection: 'row',
-    justifyContent: 'space-between',
+    justifyContent: 'flex-end',
     alignItems: 'center',
-    gap: 4,
+    gap: 3,
   },
   segment: {
     flexDirection: 'row',
@@ -237,8 +286,8 @@ const styles = StyleSheet.create({
   phaseButton: {
     justifyContent: 'center',
     alignItems: 'center',
-    minHeight: 26,
-    paddingHorizontal: 6,
+    minHeight: 23,
+    paddingHorizontal: 3,
     borderRadius: 14,
     borderWidth: StyleSheet.hairlineWidth,
     borderColor: 'transparent',
@@ -250,14 +299,22 @@ const styles = StyleSheet.create({
   playButton: {
     justifyContent: 'center',
     alignItems: 'center',
-    width: 31,
-    height: 31,
-    borderRadius: 16,
+    width: 24,
+    height: 24,
+    borderRadius: 12,
     backgroundColor: 'rgba(14, 20, 30, 0.91)',
     borderWidth: StyleSheet.hairlineWidth,
     borderColor: '#64748B',
   },
-  controlText: { color: '#F5F7FA', fontSize: 11, fontWeight: '700' },
+  creditButton: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    width: 23,
+    height: 23,
+    borderRadius: 12,
+    backgroundColor: '#37465A',
+  },
+  controlText: { color: '#F5F7FA', fontSize: 10, fontWeight: '700' },
   photoLabel: {
     position: 'absolute',
     bottom: 7,

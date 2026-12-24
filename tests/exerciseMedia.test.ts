@@ -6,7 +6,7 @@ import { BUILTIN_EXERCISES } from '../src/data/exerciseLibrary';
 const mapFile = resolve(__dirname, '../src/data/exerciseMediaMap.ts');
 const assetsDir = resolve(__dirname, '../assets/exercises');
 const requires = [
-  ...readFileSync(mapFile, 'utf8').matchAll(/\brequire\(['"]\.\.\/\.\.\/assets\/exercises\/([a-z0-9_-]+\.jpg)['"]\)/g),
+  ...readFileSync(mapFile, 'utf8').matchAll(/\brequire\(['"]\.\.\/\.\.\/assets\/exercises\/([a-z0-9_-]+\.png)['"]\)/g),
 ];
 
 const assetIds = new Map([...new Set(requires.map(([, filename]) => filename))].map(
@@ -19,8 +19,10 @@ for (const [filename, assetId] of assetIds) {
 }
 
 jest.mock('react-native', () => ({
+  Alert: { alert: jest.fn() },
   Animated: { Image: 'Animated.Image' },
   Image: 'Image',
+  Linking: { openURL: jest.fn().mockResolvedValue(undefined) },
   Pressable: 'Pressable',
   Text: 'Text',
   View: 'View',
@@ -63,24 +65,32 @@ describe('offline exercise media', () => {
     expect([...CORE_IDS, ...Object.keys(EXERCISE_MEDIA_MAP)].every((id) => exerciseIds.has(id))).toBe(true);
   });
 
-  it('references one or two bundled JPEGs for each approved entry', () => {
+  it('covers the eleven core actions with two frames each', () => {
+    for (const id of CORE_IDS) {
+      expect(EXERCISE_MEDIA_MAP[id]?.frames).toHaveLength(2);
+      expect(hasExerciseMedia({ id })).toBe(true);
+    }
+  });
+
+  it('bundles only reviewed 512px PNGs, with static references and under the budget', () => {
     const files = new Set(assetIds.keys());
-    const bundled = existsSync(assetsDir)
-      ? readdirSync(assetsDir).filter((filename) => filename.toLowerCase().endsWith('.jpg'))
-      : [];
+    const bundled = readdirSync(assetsDir).filter((filename) => filename.endsWith('.png'));
     expect(new Set(bundled)).toEqual(files);
 
+    let size = 0;
     for (const filename of files) {
       const bytes = readFileSync(resolve(assetsDir, filename));
-      expect(bytes.length).toBeGreaterThan(4);
-      expect(bytes.subarray(0, 2).toString('hex')).toBe('ffd8');
-      expect(bytes.subarray(-2).toString('hex')).toBe('ffd9');
+      size += bytes.length;
+      expect(bytes.subarray(0, 8).toString('hex')).toBe('89504e470d0a1a0a');
+      expect(bytes.readUInt32BE(16)).toBe(512);
+      expect(bytes.readUInt32BE(20)).toBe(512);
     }
+    expect(size).toBeLessThanOrEqual(10_000_000);
     const expectedIds = new Set(assetIds.values());
-    for (const { frames, sourceId } of Object.values(EXERCISE_MEDIA_MAP)) {
+    for (const [id, { frames, sourceId }] of Object.entries(EXERCISE_MEDIA_MAP)) {
       expect(sourceId.trim()).not.toBe('');
-      expect([1, 2]).toContain(frames.length);
       expect(frames.every((frame) => typeof frame === 'number' && expectedIds.has(frame))).toBe(true);
+      expect(frames).toEqual(frames.map((_, i) => assetIds.get(`${id}_${i}.png`)));
     }
   });
 
@@ -91,31 +101,43 @@ describe('offline exercise media', () => {
     expect(hasExerciseMedia({ id: 'custom_without_photo', custom_photo_uri: '  ' })).toBe(false);
   });
 
-  it('resolves two built-in frames and gives a custom photo priority', () => {
+  it('resolves the bundled frames and gives a custom photo priority', () => {
     const id = CORE_IDS[0];
-    const existing = EXERCISE_MEDIA_MAP[id];
-    const frames: [number, number] = [101, 102];
+    const { frames } = EXERCISE_MEDIA_MAP[id];
     const uri = 'file:///photos/bench.jpg';
-    EXERCISE_MEDIA_MAP[id] = { frames, sourceId: 'test fixture' };
-    try {
-      expect(getExerciseMedia({ id })).toEqual({ kind: 'builtin', frames });
-      expect(hasExerciseMedia({ id })).toBe(true);
-      expect(hasExerciseMedia({ custom_photo_uri: uri })).toBe(true);
-      expect(getExerciseMedia({ id, custom_photo_uri: uri })).toEqual({ kind: 'custom', uri });
+    expect(getExerciseMedia({ id })).toEqual({ kind: 'builtin', frames });
+    expect(hasExerciseMedia({ custom_photo_uri: uri })).toBe(true);
+    expect(getExerciseMedia({ id, custom_photo_uri: uri })).toEqual({ kind: 'custom', uri });
 
-      const thumbnail = ExerciseIllustration({ exercise: { id }, compact: true });
-      expect(thumbnail?.props.children[0].props.source).toBe(frames[0]);
-      const detail = ExerciseIllustration({ exercise: { id } });
-      expect(detail?.props.children[0].props.frames).toEqual(frames);
-      expect(detail?.props.children[0].props.showControls).toBe(true);
-    } finally {
-      if (existing) EXERCISE_MEDIA_MAP[id] = existing;
-      else delete EXERCISE_MEDIA_MAP[id];
-    }
+    const thumbnail = ExerciseIllustration({ exercise: { id }, compact: true });
+    const thumbnailImage = thumbnail?.props.children[0].props.children[0].props.children;
+    expect(thumbnailImage.props).toMatchObject({ source: frames[0], resizeMode: 'contain' });
+    const detail = ExerciseIllustration({ exercise: { id } });
+    expect(detail?.props.children[0].props.frames).toEqual(frames);
+    expect(detail?.props.children[0].props.showControls).toBe(true);
+  });
+
+  it('keeps an attribution link for static holds and enables all frames for multi-step movements', () => {
+    const staticHold = ExerciseIllustration({ exercise: { id: 'plank' } });
+    expect(EXERCISE_MEDIA_MAP.plank.frames).toHaveLength(1);
+    const credit = staticHold?.props.children[0].props.children[1].props.children;
+    const creditProps = credit.type().props;
+    expect(creditProps.accessibilityLabel).toContain('CC BY-SA 4.0');
+    creditProps.onPress();
+    expect(require('react-native').Alert.alert).toHaveBeenCalledWith(
+      '动作示范图',
+      expect.stringContaining('FitLog'),
+      expect.arrayContaining([expect.objectContaining({ text: '许可' }), expect.objectContaining({ text: '图源' })]),
+    );
+
+    const detail = ExerciseIllustration({ exercise: { id: 'burpee' } });
+    expect(EXERCISE_MEDIA_MAP.burpee.frames).toHaveLength(3);
+    expect(detail?.props.children[0].props.frames).toEqual(EXERCISE_MEDIA_MAP.burpee.frames);
   });
 
   it('returns no view for an exercise without photos even if an old pose key is supplied', () => {
     expect(ExerciseIllustration({})).toBeNull();
+    expect(ExerciseIllustration({ exercise: { id: 'box_squat' } })).toBeNull();
     expect(ExerciseIllustration({
       exercise: { id: 'custom_without_photo', muscle_group: '胸' },
       poseKey: 'bench_press',
