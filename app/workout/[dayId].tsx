@@ -8,6 +8,7 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { Action, Badge, colors, confirmDelete, errorMessage, ui } from '../../src/theme/theme';
 import { ExerciseDetails, ExercisePickerModal, useExerciseCatalog } from '../../src/components/ExercisePickerModal';
 import { getAllExercises } from '../../src/data/exerciseLibrary';
+import { hasExerciseMedia } from '../../src/data/exerciseMediaMap';
 import type { ExerciseDefinition } from '../../src/types/exercise';
 import {
   createSessionExercise, createSessionSet, deleteWorkoutSession, getActiveWorkout, getAppSettings, groupPyramidSets,
@@ -643,6 +644,7 @@ export default function WorkoutScreen() {
   const catalog = new Map(getAllExercises(customExercises).map((definition) => [definition.id, definition]));
   const menuItem = session.exercises.find(({ key }) => key === exerciseMenu);
   const menuDefinition = menuItem && catalog.get(menuItem.exercise_id);
+  const menuHasMedia = hasExerciseMedia(menuDefinition);
 
   function renderSet(exerciseKey: string, set: SessionSet) {
     return (
@@ -725,7 +727,7 @@ export default function WorkoutScreen() {
         onClose={() => setPicker(null)} onSelect={selectExercise} />
 
       {illustration && (
-        <SheetView title="动作示范" close={() => setIllustration(null)}>
+        <SheetView title={hasExerciseMedia(illustration) ? '动作示范与要领' : '动作要领'} close={() => setIllustration(null)}>
           <ExerciseDetails exercise={illustration} />
         </SheetView>
       )}
@@ -733,10 +735,10 @@ export default function WorkoutScreen() {
       {menuItem && (
         <SheetView title={menuItem.name} close={() => setExerciseMenu(null)}>
           {menuItem.cues && <Text style={ui.muted}>{menuItem.cues}</Text>}
-          {menuDefinition && <Action icon="play-circle-outline" onPress={() => {
+          {menuDefinition && <Action icon={menuHasMedia ? 'play-circle-outline' : 'information-outline'} onPress={() => {
             setExerciseMenu(null);
             setIllustration(menuDefinition);
-          }}>查看示范与要领</Action>}
+          }}>{menuHasMedia ? '查看示范与要领' : '查看动作要领'}</Action>}
           <Action icon="swap-horizontal" onPress={() => {
             setExerciseMenu(null);
             setPicker({ replacementKey: menuItem.key });

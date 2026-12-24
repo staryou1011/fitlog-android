@@ -7,6 +7,7 @@ import { ActivityIndicator, Alert, FlatList, Image, KeyboardAvoidingView, Modal,
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { ExerciseIllustration } from './ExerciseIllustration';
 import { createCustomExerciseDraft, searchExercises } from '../data/exerciseLibrary';
+import { hasExerciseMedia } from '../data/exerciseMediaMap';
 import { deleteCustomExercise, listCustomExercises, saveCustomExercise } from '../db/database';
 import { Action, Badge, colors, confirmDelete, errorMessage, tap, ui } from '../theme/theme';
 import type { EquipmentType, ExerciseDefinition, MuscleGroup } from '../types/exercise';
@@ -119,8 +120,9 @@ export function ExerciseDetails({ exercise }: { exercise: ExerciseDefinition }) 
     <>
       <Text style={ui.title}>{exercise.name}</Text>
       {exercise.english_name !== exercise.name && <Text style={ui.muted}>{exercise.english_name}</Text>}
-      <ExerciseIllustration exercise={exercise} width={Math.min(width - 40, 450)} height={196}
-        showMuscleBadge={false} style={styles.detailImage} />
+      {hasExerciseMedia(exercise) && (
+        <ExerciseIllustration exercise={exercise} width={Math.min(width - 40, 450)} height={238} style={styles.detailImage} />
+      )}
       <View style={ui.card}>
         <View style={ui.wrap}>
           <Badge tone="accent">{exercise.muscle_group} · 主肌群</Badge>
@@ -334,8 +336,9 @@ export function ExerciseLibraryView({ title = '动作库', onClose, onSelect, ba
                 if (onSelect) onSelect(item);
                 else setDetail(item);
               }} style={({ pressed }) => [ui.row, ui.fill, styles.itemMain, pressed && styles.pressed]}>
-                <ExerciseIllustration exercise={item} width={64} height={62}
-                  autoPlay={false} showToggle={false} showMuscleBadge={false} style={styles.thumb} />
+                {hasExerciseMedia(item) && (
+                  <ExerciseIllustration exercise={item} compact width={64} height={62} />
+                )}
                 <View style={ui.fill}>
                   <Text style={ui.subtitle}>{item.name}</Text>
                   {item.english_name !== item.name && <Text style={ui.muted} numberOfLines={1}>{item.english_name}</Text>}
@@ -385,8 +388,7 @@ const styles = StyleSheet.create({
   pressed: { opacity: 0.65 },
   tags: { gap: 4, marginTop: 5 },
   hidden: { display: 'none' },
-  thumb: { borderRadius: 11 },
-  detailImage: { alignSelf: 'center', borderRadius: 18 },
+  detailImage: { alignSelf: 'center' },
   note: { minHeight: 90, textAlignVertical: 'top' },
   photo: { width: 100, height: 74, borderRadius: 11 },
 });

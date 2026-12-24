@@ -3,6 +3,7 @@ import { Alert, Animated, Image, Linking, Pressable, StyleSheet, Text, View } fr
 import type { StyleProp, ViewStyle } from 'react-native';
 import { BUILTIN_EXERCISE_MEDIA_CREDITS, getExerciseMedia } from '../data/exerciseMediaMap';
 import type { ExerciseMediaEntry } from '../data/exerciseMediaMap';
+import { colors } from '../theme/colors';
 import type { ExerciseDefinition, IllustrationPoseKey, MuscleGroup } from '../types/exercise';
 
 export { ILLUSTRATION_POSE_KEYS } from '../types/exercise';
@@ -65,7 +66,7 @@ function ArtworkCredit() {
           ],
         );
       }}
-      style={styles.creditButton}
+      style={styles.controlButton}
     >
       <Text style={styles.controlText}>CC</Text>
     </Pressable>
@@ -157,7 +158,7 @@ function DemoFrames({
                       phase === index && highlightColor && { borderColor: highlightColor },
                     ]}
                   >
-                    <Text numberOfLines={1} style={styles.controlText}>{label}</Text>
+                    <Text numberOfLines={1} style={[styles.controlText, phase === index && styles.selectedText]}>{label}</Text>
                   </Pressable>
                 );
               })}
@@ -167,7 +168,7 @@ function DemoFrames({
               accessibilityLabel={playing ? '暂停动作演示' : '播放动作演示'}
               hitSlop={3}
               onPress={() => setPlaying((current) => !current)}
-              style={styles.playButton}
+              style={styles.controlButton}
             >
               <Text style={styles.controlText}>{playing ? 'Ⅱ' : '▶'}</Text>
             </Pressable>
@@ -203,7 +204,7 @@ export function ExerciseIllustration({
 
   if (media.kind === 'custom') {
     return (
-      <View style={[styles.container, dimensions, style]}>
+      <View style={[styles.container, compact && styles.compactContainer, dimensions, style]}>
         <Image
           source={{ uri: media.uri }}
           resizeMode="cover"
@@ -220,7 +221,7 @@ export function ExerciseIllustration({
   const thumbnail = compact || (!autoPlay && !(showControls ?? showToggle));
   const showDemo = !thumbnail && media.frames.length > 1;
   return (
-    <View style={[styles.container, styles.artworkCanvas, dimensions, style]}>
+    <View style={[styles.container, thumbnail && styles.compactContainer, dimensions, style]}>
       {showDemo ? (
         <DemoFrames
           key={exercise?.id}
@@ -233,7 +234,7 @@ export function ExerciseIllustration({
         />
       ) : (
         <>
-          <View style={styles.artworkStage}>
+          <View style={[styles.artworkStage, thumbnail && styles.thumbnailStage]}>
             <Image source={media.frames[0]} resizeMode="contain" style={styles.photo} accessibilityLabel={`${name} · 动作示范`} />
           </View>
           {!thumbnail && <View style={styles.controls}><ArtworkCredit /></View>}
@@ -253,68 +254,69 @@ const styles = StyleSheet.create({
   container: {
     position: 'relative',
     overflow: 'hidden',
-    borderRadius: 14,
+    borderRadius: 18,
     borderWidth: StyleSheet.hairlineWidth,
-    borderColor: '#465160',
-    backgroundColor: '#131B27',
+    borderColor: colors.border,
+    backgroundColor: colors.raised,
   },
-  artworkCanvas: { backgroundColor: '#F7F5F0', borderColor: '#B9B8B2' },
-  artworkStage: { flex: 1, marginHorizontal: 3, marginTop: 3 },
+  compactContainer: { borderRadius: 11 },
+  artworkStage: {
+    flex: 1,
+    margin: 5,
+    borderRadius: 13,
+    overflow: 'hidden',
+    backgroundColor: '#F7F5F0',
+  },
+  thumbnailStage: { margin: 0, borderRadius: 0 },
   photo: {
     ...StyleSheet.absoluteFillObject,
     width: '100%',
     height: '100%',
   },
   controls: {
-    minHeight: 28,
-    paddingHorizontal: 3,
-    paddingBottom: 3,
+    paddingHorizontal: 6,
+    paddingBottom: 5,
     flexDirection: 'row',
+    flexWrap: 'wrap',
     justifyContent: 'flex-end',
     alignItems: 'center',
-    gap: 3,
+    gap: 4,
   },
   segment: {
     flexDirection: 'row',
     gap: 2,
     padding: 2,
     borderRadius: 18,
-    backgroundColor: 'rgba(14, 20, 30, 0.91)',
+    backgroundColor: colors.panel,
     borderWidth: StyleSheet.hairlineWidth,
-    borderColor: '#64748B',
+    borderColor: colors.border,
   },
   phaseButton: {
     justifyContent: 'center',
     alignItems: 'center',
-    minHeight: 23,
-    paddingHorizontal: 3,
-    borderRadius: 14,
+    minHeight: 40,
+    minWidth: 40,
+    paddingHorizontal: 7,
+    borderRadius: 999,
     borderWidth: StyleSheet.hairlineWidth,
     borderColor: 'transparent',
   },
   selectedPhase: {
-    backgroundColor: '#40526D',
-    borderColor: '#788CA9',
+    backgroundColor: colors.accentWash,
+    borderColor: colors.accentBorder,
   },
-  playButton: {
+  controlButton: {
     justifyContent: 'center',
     alignItems: 'center',
-    width: 24,
-    height: 24,
-    borderRadius: 12,
-    backgroundColor: 'rgba(14, 20, 30, 0.91)',
+    width: 44,
+    height: 44,
+    borderRadius: 999,
+    backgroundColor: colors.panel,
     borderWidth: StyleSheet.hairlineWidth,
-    borderColor: '#64748B',
+    borderColor: colors.border,
   },
-  creditButton: {
-    alignItems: 'center',
-    justifyContent: 'center',
-    width: 23,
-    height: 23,
-    borderRadius: 12,
-    backgroundColor: '#37465A',
-  },
-  controlText: { color: '#F5F7FA', fontSize: 10, fontWeight: '700' },
+  controlText: { color: colors.text, fontSize: 11, fontWeight: '700' },
+  selectedText: { color: colors.accent },
   photoLabel: {
     position: 'absolute',
     bottom: 7,
@@ -322,10 +324,10 @@ const styles = StyleSheet.create({
     paddingHorizontal: 8,
     paddingVertical: 4,
     borderRadius: 10,
-    backgroundColor: 'rgba(14, 20, 30, 0.88)',
+    backgroundColor: colors.overlay,
   },
   compactPhotoLabel: { bottom: 3, right: 3, paddingHorizontal: 4, paddingVertical: 2 },
-  labelText: { color: '#F5F7FA', fontSize: 11, fontWeight: '600' },
+  labelText: { color: colors.text, fontSize: 11, fontWeight: '600' },
   compactLabelText: { fontSize: 9 },
   muscleBadge: {
     position: 'absolute',
@@ -337,7 +339,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 7,
     paddingVertical: 4,
     borderRadius: 10,
-    backgroundColor: 'rgba(14, 20, 30, 0.88)',
+    backgroundColor: colors.overlay,
   },
   badgeDot: { width: 6, height: 6, borderRadius: 3 },
 });

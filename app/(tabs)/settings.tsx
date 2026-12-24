@@ -1,6 +1,5 @@
 import { useEffect, useState } from 'react';
 import MaterialCommunityIcons from '@expo/vector-icons/MaterialCommunityIcons';
-import Constants from 'expo-constants';
 import * as IntentLauncher from 'expo-intent-launcher';
 import { router } from 'expo-router';
 import { ActivityIndicator, Linking, Platform, ScrollView, Switch, Text, TextInput, View } from 'react-native';
@@ -8,9 +7,9 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { Action, Badge, colors, errorMessage, ui, type IconName } from '../../src/theme/theme';
 import { UpdateModal } from '../../src/components/UpdateModal';
 import { DEFAULT_SETTINGS, getAppSettings, saveAppSettings, type AppSettings } from '../../src/db/database';
-import { buildDownloadUrl, checkLatestRelease, type ReleaseCheckResult } from '../../src/services/githubUpdater';
+import { buildDownloadUrl, checkLatestRelease, getAppVersion, type ReleaseCheckResult } from '../../src/services/githubUpdater';
 
-export const appVersion = Constants.expoConfig?.version ?? '0.1.0';
+const appVersion = getAppVersion();
 
 function SectionHeading({ icon, children }: { icon: IconName; children: string }) {
   return (
@@ -133,6 +132,10 @@ export default function SettingsScreen() {
         </View>
         {loading && <ActivityIndicator color={colors.accent} />}
         <Action primary disabled={busy || loading} onPress={() => void run(save)}>保存设置</Action>
+        <View style={ui.card}>
+          <SectionHeading icon="information-outline">关于与开源致谢</SectionHeading>
+          <Text style={ui.muted}>动作示范图来自 Bryl Lim 的 Workout Guide，部分改编自 Everkinetic，采用 CC BY-SA 4.0 许可。</Text>
+        </View>
       </ScrollView>
       <UpdateModal
         visible={release !== null}

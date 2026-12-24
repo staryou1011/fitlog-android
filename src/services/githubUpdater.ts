@@ -1,4 +1,10 @@
+import appConfig from '../../app.json';
+
 export const DEFAULT_GITHUB_REPO = 'staryou1011/fitlog-android';
+
+export function getAppVersion(): string {
+  return (require('expo-constants') as typeof import('expo-constants')).default.expoConfig?.version ?? appConfig.expo.version;
+}
 
 export interface ReleaseCheckResult {
   currentVersion: string;
@@ -112,8 +118,7 @@ export async function checkLatestRelease(options: {
 } = {}): Promise<ReleaseCheckResult> {
   const repo = options.repo?.trim() || DEFAULT_GITHUB_REPO;
   const apiBaseUrl = (options.apiBaseUrl?.trim() || 'https://api.github.com').replace(/\/+$/, '');
-  const currentVersion = options.currentVersion ??
-    (require('expo-constants') as typeof import('expo-constants')).default.expoConfig?.version ?? '0.1.0';
+  const currentVersion = options.currentVersion ?? getAppVersion();
   if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) {
     throw new Error('GitHub 仓库应填写为「所有者/仓库名」。');
   }
