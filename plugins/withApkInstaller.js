@@ -1,4 +1,4 @@
-const { withAndroidManifest } = require('@expo/config-plugins');
+const { withAndroidManifest } = require('expo/config-plugins');
 
 const permissions = [
   'android.permission.REQUEST_INSTALL_PACKAGES',

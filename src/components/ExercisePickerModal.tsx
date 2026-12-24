@@ -45,7 +45,7 @@ export interface ExercisePickerModalProps {
   /** 新建自定义动作后交由上层持久化（DB / 文件 / 全局状态均可） */
   onCreateCustomExercise?: (
     exercise: ExerciseDefinition
-  ) => void | Promise<void>;
+  ) => ExerciseDefinition | void | Promise<ExerciseDefinition | void>;
   customExercises?: ExerciseDefinition[];
   title?: string;
   initialMuscleGroup?: MuscleGroup | '全部';
@@ -108,6 +108,7 @@ export function ExercisePickerModal({
 
   useEffect(() => {
     if (visible) {
+      setQuery('');
       setMuscleGroup(initialMuscleGroup);
       setEquipment(initialEquipment);
       setExpandedId(null);
@@ -126,12 +127,12 @@ export function ExercisePickerModal({
 
   const mergedCustom = useMemo(() => {
     const map = new Map<string, ExerciseDefinition>();
-    for (const item of customExercises) {
+    for (const item of localCustom) {
       if (item && item.id) {
         map.set(item.id, item);
       }
     }
-    for (const item of localCustom) {
+    for (const item of customExercises) {
       if (item && item.id) {
         map.set(item.id, item);
       }
@@ -239,16 +240,14 @@ export function ExercisePickerModal({
 
     setSaving(true);
     try {
-      if (onCreateCustomExercise) {
-        await onCreateCustomExercise(draft);
-      }
-      setLocalCustom((prev) => [...prev, draft]);
+      const saved = await onCreateCustomExercise?.(draft) ?? draft;
+      setLocalCustom((prev) => [...prev, saved]);
       resetForm();
       setCreating(false);
       setQuery('');
       setMuscleGroup('全部');
       setEquipment('全部');
-      handleSelect(draft);
+      handleSelect(saved);
     } catch {
       setSaving(false);
       Alert.alert('保存失败', '自定义动作未能保存，请稍后重试。');
@@ -368,6 +367,7 @@ export function ExercisePickerModal({
       animationType="slide"
       transparent={false}
       onRequestClose={() => {
+        if (saving) return;
         if (creating) {
           setCreating(false);
           resetForm();
@@ -383,6 +383,7 @@ export function ExercisePickerModal({
         >
           <View style={styles.header}>
             <Pressable
+              disabled={saving}
               onPress={() => {
                 if (creating) {
                   setCreating(false);

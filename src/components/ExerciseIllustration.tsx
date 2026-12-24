@@ -828,14 +828,14 @@ export function ExerciseIllustration({
   );
 
   useEffect(() => {
-    if (!playing || photoUri || !autoPlay) {
+    if (!playing || photoUri) {
       return;
     }
     const timer = setInterval(() => {
       setPhase((prev) => (prev === 0 ? 1 : 0));
     }, 1050);
     return () => clearInterval(timer);
-  }, [playing, photoUri, autoPlay]);
+  }, [playing, photoUri]);
 
   const w = width ?? size;
   const h = height ?? size;

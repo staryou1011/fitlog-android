@@ -6,10 +6,16 @@ import {
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Action, colors, errorMessage, ui } from '../_layout';
+import { ExerciseIllustration } from '../../src/components/ExerciseIllustration';
+import { ExercisePickerModal } from '../../src/components/ExercisePickerModal';
+import { findExerciseByIdOrName } from '../../src/data/exerciseLibrary';
+import type { ExerciseDefinition } from '../../src/types/exercise';
 import {
   createSessionExercise, createSessionSet, getActiveWorkout, getAppSettings, groupPyramidSets,
-  saveWorkoutSession, startWorkout, type SessionExercise, type SessionSet, type WorkoutSession,
+  saveWorkoutSession, startWorkout,
+  type SessionExercise, type SessionSet, type WorkoutSession,
 } from '../../src/db/database';
+import { useCustomExercises } from '../../src/hooks/useCustomExercises';
 import { cancelRestNotification, requestRestNotifications, useRestTimer } from '../../src/hooks/useRestTimer';
 import { shareWorkoutLog } from '../../src/services/logExport';
 import { correctRest, recordRest, startRest } from '../../src/services/restTimer';
@@ -19,6 +25,7 @@ import {
 } from '../../src/types/workout';
 
 type Sheet = 'finish' | 'exercise' | 'rest' | null;
+type ExercisePicker = { replacementKey?: string } | null;
 type CardioDraft = { activity: string; minutes: string; intensity: CardioIntensity; kcal: string; note: string };
 const newCardio = (): CardioDraft => ({ activity: '', minutes: '', intensity: '未记录', kcal: '', note: '' });
 const tag = 'fitlog-workout';
@@ -233,6 +240,9 @@ export default function WorkoutScreen() {
   const [attempt, setAttempt] = useState(0);
   const [keepAwake, setKeepAwake] = useState(false);
   const [sheet, setSheet] = useState<Sheet>(null);
+  const [picker, setPicker] = useState<ExercisePicker>(null);
+  const [illustration, setIllustration] = useState<ExerciseDefinition | null>(null);
+  const { customExercises, customExerciseError, createCustomExercise } = useCustomExercises();
   const [exerciseName, setExerciseName] = useState('');
   const [basis, setBasis] = useState<LoadBasis>('器械读数');
   const [notes, setNotes] = useState('');
@@ -251,7 +261,8 @@ export default function WorkoutScreen() {
     const load = async () => {
       if (!dayId) throw new Error('找不到训练日');
       const [record, settings] = await Promise.all([
-        planId ? startWorkout(planId, dayId) : getActiveWorkout(), getAppSettings(),
+        planId ? startWorkout(planId, dayId) : getActiveWorkout(),
+        getAppSettings(),
       ]);
       if (!record) throw new Error('没有需要恢复的训练');
       if (!live) return;
@@ -375,7 +386,7 @@ export default function WorkoutScreen() {
     setSelected(null);
   }
 
-  function switchAlternative(key: string, choice: PlanExerciseAlternative | null) {
+  function switchAlternative(key: string, choice: PlanExerciseAlternative | null, definition?: ExerciseDefinition) {
     const active = current.current;
     const item = active?.exercises.find((exercise) => exercise.key === key);
     if (!active || !item) return;
@@ -384,12 +395,15 @@ export default function WorkoutScreen() {
       setError('替代动作最多支持安排 20 个工作组');
       return;
     }
-    const touched = item.sets.some(({ log }) => log.completed || log.rest_before_actual_sec !== null);
+    const touched = item.sets.some(({ log }) => log.completed || Boolean(log.skipped_reason)
+      || log.rest_before_actual_sec !== null || log.actual_weight_kg !== null || log.actual_reps !== null
+      || log.rir !== null || log.form_stable !== null || log.note !== null);
     const replacementKey = touched ? `exercise:${Date.now()}:${active.exercises.length}` : key;
     const replacement = createSessionExercise(choice ? {
-      ...original, exercise_id: choice.exercise_id, name: choice.name, grip: '不适用', mode: '常规',
+      ...original, exercise_id: choice.exercise_id, name: choice.name,
+      grip: definition?.default_grip ?? '不适用', mode: '常规',
       load_basis: choice.load_basis, recommended_rest_sec: choice.recommended_rest_sec ?? original.recommended_rest_sec,
-      cues: choice.reason ?? null, warmup_sets: [],
+      cues: choice.reason ?? definition?.cues.join('；') ?? null, warmup_sets: [],
       working_sets: Array.from({ length: choice.target_sets ?? original.working_sets.length }, (_, index) => ({
         set_index: index + 1, target_weight_kg: null, target_reps: null, target_reps_range: choice.target_reps_range,
       })),
@@ -406,6 +420,28 @@ export default function WorkoutScreen() {
         exercise.key !== key ? [exercise] : touched ? [retained, replacement] : [replacement]),
     });
     setSelected(replacement.sets[0]?.key ?? null);
+  }
+
+  function selectExercise(definition: ExerciseDefinition) {
+    const key = picker?.replacementKey;
+    if (!key) {
+      addExercise(definition);
+      return;
+    }
+    const item = current.current?.exercises.find((exercise) => exercise.key === key);
+    if (!item || item.exercise_id === definition.id) return;
+    if (item.original.exercise_id === definition.id) {
+      switchAlternative(key, null);
+      return;
+    }
+    const alternative = item.original.alternatives?.find((choice) => choice.exercise_id === definition.id);
+    switchAlternative(key, alternative ?? {
+      exercise_id: definition.id,
+      name: definition.name,
+      load_basis: definition.default_load_basis,
+      recommended_rest_sec: definition.default_rest_sec,
+      target_sets: Math.min(20, Math.max(1, item.original.working_sets.length)),
+    }, definition);
   }
 
   function addExercise(definition: {
@@ -533,6 +569,8 @@ export default function WorkoutScreen() {
                 const alternatives = exercise.original.alternatives ?? [];
                 const total = exercise.sets.length;
                 const done = exercise.sets.filter(({ log }) => log.completed).length;
+                const exerciseDef = findExerciseByIdOrName(exercise.exercise_id, customExercises)
+                  ?? findExerciseByIdOrName(exercise.name, customExercises);
                 return (
                   <View key={exercise.key} style={ui.card}>
                     <View style={ui.row}>
@@ -541,7 +579,7 @@ export default function WorkoutScreen() {
                     </View>
                     <Text style={ui.muted}>{exercise.load_basis}{exercise.original.optional ? ' · 选做' : ''} · 默认休息 {exercise.recommendedRestSec} 秒</Text>
                     {exercise.cues && <Text style={ui.muted}>{exercise.cues}</Text>}
-                    {/* ExerciseIllustration 挂载点：以 exercise.exercise_id / name 从动作库查找。 */}
+                    {exerciseDef && <Action onPress={() => setIllustration(exerciseDef)}>查看动作示意与要点</Action>}
                     {exercise.grip !== '不适用' && (
                       <>
                         <View style={ui.wrap}>
@@ -558,16 +596,15 @@ export default function WorkoutScreen() {
                         </View>
                       </>
                     )}
-                    {alternatives.length > 0 && (
-                      <View style={ui.wrap}>
-                        {exercise.exercise_id !== exercise.original.exercise_id && (
-                          <Action onPress={() => switchAlternative(exercise.key, null)}>换回原动作</Action>
-                        )}
-                        {alternatives.filter((choice) => choice.exercise_id !== exercise.exercise_id).map((choice) => (
-                          <Action key={choice.exercise_id} onPress={() => switchAlternative(exercise.key, choice)}>换 {choice.name}</Action>
-                        ))}
-                      </View>
-                    )}
+                    <View style={ui.wrap}>
+                      <Action onPress={() => { setError(''); setPicker({ replacementKey: exercise.key }); }}>替换动作</Action>
+                      {exercise.exercise_id !== exercise.original.exercise_id && (
+                        <Action onPress={() => switchAlternative(exercise.key, null)}>换回原动作</Action>
+                      )}
+                      {alternatives.filter((choice) => choice.exercise_id !== exercise.exercise_id).map((choice) => (
+                        <Action key={choice.exercise_id} onPress={() => switchAlternative(exercise.key, choice)}>换 {choice.name}</Action>
+                      ))}
+                    </View>
                     {warmups.length > 0 && <Text style={ui.accent}>热身组</Text>}
                     {warmups.map(renderSet)}
                     {working.length > 0 && <Text style={ui.accent}>工作组</Text>}
@@ -589,9 +626,11 @@ export default function WorkoutScreen() {
                   </View>
                 );
               })}
-              {/* ExercisePickerModal 挂载点：将 visible / onClose 绑定到界面状态，onSelect={addExercise}。
-                  保留手动录入作为空白训练日的快速入口。 */}
-              <Action onPress={() => { setError(''); setSheet('exercise'); }}>＋ 添加动作</Action>
+              <View style={ui.wrap}>
+                <Action onPress={() => { setError(''); setPicker({}); }}>＋ 添加动作</Action>
+                <Action onPress={() => { setError(''); setSheet('exercise'); }}>手动录入动作</Action>
+              </View>
+              {!!customExerciseError && <Text accessibilityLiveRegion="polite" style={ui.warning}>{customExerciseError}</Text>}
             </>
           )}
           {!sheet && !!error && <Text style={ui.warning} accessibilityLiveRegion="polite">{error}</Text>}
@@ -601,6 +640,22 @@ export default function WorkoutScreen() {
 
       <RestDock session={session} disabled={finishing} onStart={startNext}
         onFinish={() => { setError(''); setSheet('finish'); }} />
+
+      <ExercisePickerModal
+        visible={picker !== null}
+        title={picker?.replacementKey ? '替换动作' : '添加动作'}
+        onClose={() => setPicker(null)}
+        onSelect={selectExercise}
+        customExercises={customExercises}
+        onCreateCustomExercise={createCustomExercise}
+      />
+
+      {illustration && (
+        <SheetView title={illustration.name} close={() => setIllustration(null)}>
+          <ExerciseIllustration exercise={illustration} width={230} height={170} />
+          {illustration.cues.map((cue, index) => <Text key={index} style={ui.text}>{cue}</Text>)}
+        </SheetView>
+      )}
 
       {sheet === 'exercise' && (
         <SheetView title="添加动作" close={() => setSheet(null)}>

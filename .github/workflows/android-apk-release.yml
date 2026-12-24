@@ -34,12 +34,7 @@ jobs:
           java-version: '17'
 
       - name: Install dependencies
-        run: |
-          if [[ -f package-lock.json || -f npm-shrinkwrap.json ]]; then
-            npm ci
-          else
-            npm install
-          fi
+        run: npm ci
 
       - name: Type check and test
         run: |
@@ -66,7 +61,7 @@ jobs:
           printf 'APK_NAME=fitlog-%s.apk\n' "$version" >> "$GITHUB_ENV"
 
       - name: Generate Android project
-        run: npx expo prebuild --platform android --non-interactive --clean
+        run: npx expo prebuild --platform android --clean
 
       - uses: gradle/actions/setup-gradle@v4
 
@@ -94,6 +89,9 @@ jobs:
               buildTypes.release.signingConfig = signingConfigs.release
           }
           GRADLE
+          elif [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            echo '::error::A tagged release requires all four Android signing secrets.'
+            exit 1
           else
             echo '::warning::Release signing requires all four Android secrets. This APK uses the Expo template debug key.'
             cat >> app/build.gradle <<'GRADLE'

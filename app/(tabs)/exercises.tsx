@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Alert,
   FlatList,
@@ -14,7 +14,6 @@ import {
   useWindowDimensions,
 } from 'react-native';
 import * as ImagePicker from 'expo-image-picker';
-import * as FileSystem from 'expo-file-system';
 import { ExerciseIllustration } from '../../src/components/ExerciseIllustration';
 import {
   BUILTIN_EXERCISES,
@@ -23,7 +22,7 @@ import {
   createCustomExerciseDraft,
   searchExercises,
 } from '../../src/data/exerciseLibrary';
-import type { CustomExerciseStore } from '../../src/types/exercise';
+import { useCustomExercises } from '../../src/hooks/useCustomExercises';
 import type {
   EquipmentType,
   ExerciseDefinition,
@@ -39,64 +38,6 @@ const LOAD_BASIS_OPTIONS: LoadBasis[] = [
   '自重',
   '助力',
 ];
-
-/**
- * 集成阶段可由上层注入全局存储适配器（例如基于 SQLite 的实现）：
- * `globalThis.__FITLOG_EXERCISE_STORE__ = { list, save }`
- * 未注入时自动退回本机 JSON 文件持久化，保证离线可用。
- */
-function getExternalStore(): CustomExerciseStore | null {
-  const scope = globalThis as typeof globalThis & {
-    __FITLOG_EXERCISE_STORE__?: CustomExerciseStore;
-  };
-  const store = scope.__FITLOG_EXERCISE_STORE__;
-  return store && typeof store === 'object' ? store : null;
-}
-
-function customExercisesFilePath(): string | null {
-  const base = FileSystem.documentDirectory;
-  if (!base) {
-    return null;
-  }
-  return `${base}fitlog-custom-exercises.json`;
-}
-
-async function readCustomExercisesFromFile(): Promise<ExerciseDefinition[]> {
-  const path = customExercisesFilePath();
-  if (!path) {
-    return [];
-  }
-  try {
-    const info = await FileSystem.getInfoAsync(path);
-    if (!info.exists) {
-      return [];
-    }
-    const raw = await FileSystem.readAsStringAsync(path);
-    const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) {
-      return [];
-    }
-    return parsed.filter(
-      (item): item is ExerciseDefinition =>
-        !!item &&
-        typeof item === 'object' &&
-        typeof (item as ExerciseDefinition).id === 'string' &&
-        typeof (item as ExerciseDefinition).name === 'string'
-    );
-  } catch {
-    return [];
-  }
-}
-
-async function writeCustomExercisesToFile(
-  exercises: ExerciseDefinition[]
-): Promise<void> {
-  const path = customExercisesFilePath();
-  if (!path) {
-    throw new Error('本机文件存储不可用');
-  }
-  await FileSystem.writeAsStringAsync(path, JSON.stringify(exercises));
-}
 
 function ChoicePill({
   label,
@@ -124,7 +65,7 @@ function ChoicePill({
 interface CustomExerciseFormModalProps {
   visible: boolean;
   onClose: () => void;
-  onSave: (exercise: ExerciseDefinition) => Promise<void>;
+  onSave: (exercise: ExerciseDefinition) => Promise<ExerciseDefinition>;
 }
 
 function CustomExerciseFormModal({
@@ -375,57 +316,15 @@ function CustomExerciseFormModal({
   );
 }
 
-export interface ExerciseLibraryScreenProps {
-  customExercises?: ExerciseDefinition[];
-  onCreateCustomExercise?: (
-    exercise: ExerciseDefinition
-  ) => void | Promise<void>;
-}
-
-export function ExerciseLibraryScreen({
-  customExercises: injectedCustom,
-  onCreateCustomExercise,
-}: ExerciseLibraryScreenProps = {}) {
+export default function ExercisesScreen() {
   const { width: windowWidth } = useWindowDimensions();
+  const { customExercises, customExerciseError, createCustomExercise } = useCustomExercises();
   const [query, setQuery] = useState('');
   const [muscleGroup, setMuscleGroup] = useState<MuscleGroup | '全部'>('全部');
   const [equipment, setEquipment] = useState<EquipmentType | '全部'>('全部');
-  const [customExercises, setCustomExercises] = useState<ExerciseDefinition[]>(
-    injectedCustom ?? []
-  );
   const [detailExercise, setDetailExercise] =
     useState<ExerciseDefinition | null>(null);
   const [addVisible, setAddVisible] = useState(false);
-
-  useEffect(() => {
-    if (injectedCustom) {
-      setCustomExercises(injectedCustom);
-      return;
-    }
-    let cancelled = false;
-    const load = async () => {
-      try {
-        const store = getExternalStore();
-        if (store?.list) {
-          const listed = await store.list();
-          if (!cancelled && Array.isArray(listed)) {
-            setCustomExercises(listed);
-          }
-          return;
-        }
-        const fileList = await readCustomExercisesFromFile();
-        if (!cancelled) {
-          setCustomExercises(fileList);
-        }
-      } catch {
-        // 本地存储不可用时仍然允许浏览内置动作库
-      }
-    };
-    void load();
-    return () => {
-      cancelled = true;
-    };
-  }, [injectedCustom]);
 
   const filtered = useMemo(
     () =>
@@ -434,27 +333,6 @@ export function ExerciseLibraryScreen({
         customExercises
       ),
     [query, muscleGroup, equipment, customExercises]
-  );
-
-  const handleSaveCustom = useCallback(
-    async (exercise: ExerciseDefinition) => {
-      if (onCreateCustomExercise) {
-        await onCreateCustomExercise(exercise);
-      } else {
-        const store = getExternalStore();
-        if (store?.save) {
-          await store.save(exercise);
-        } else {
-          await writeCustomExercisesToFile([exercise, ...customExercises]);
-        }
-      }
-      setCustomExercises((prev) =>
-        prev.some((item) => item.id === exercise.id)
-          ? prev
-          : [exercise, ...prev]
-      );
-    },
-    [onCreateCustomExercise, customExercises]
   );
 
   const detailWidth = Math.min(Math.max(windowWidth - 48, 220), 340);
@@ -578,6 +456,7 @@ export function ExerciseLibraryScreen({
             内置 {BUILTIN_EXERCISES.length} · 自定义 {customExercises.length}
           </Text>
         </View>
+        {!!customExerciseError && <Text accessibilityLiveRegion="polite" style={styles.statsText}>{customExerciseError}</Text>}
       </View>
 
       <FlatList
@@ -600,7 +479,7 @@ export function ExerciseLibraryScreen({
       <CustomExerciseFormModal
         visible={addVisible}
         onClose={() => setAddVisible(false)}
-        onSave={handleSaveCustom}
+        onSave={createCustomExercise}
       />
 
       <Modal
@@ -704,10 +583,6 @@ export function ExerciseLibraryScreen({
       </Modal>
     </SafeAreaView>
   );
-}
-
-export default function ExercisesScreen() {
-  return <ExerciseLibraryScreen />;
 }
 
 const styles = StyleSheet.create({

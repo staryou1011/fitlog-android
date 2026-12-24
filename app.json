@@ -20,6 +20,7 @@
       "expo-router",
       "expo-sqlite",
       "expo-notifications",
+      "./plugins/withApkInstaller",
       ["expo-splash-screen", {
         "image": "./assets/splash-icon.png",
         "imageWidth": 160,

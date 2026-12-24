@@ -140,13 +140,3 @@ export interface ExerciseSearchOptions {
   muscleGroup?: MuscleGroup | '全部';
   equipment?: EquipmentType | '全部';
 }
-
-/** 动作库可选的外部存储适配器（便于上层 DB 注入，无需静态依赖 src/db） */
-export interface CustomExerciseStore {
-  list?: () =>
-    | CustomExerciseStoreItem[]
-    | Promise<CustomExerciseStoreItem[]>;
-  save?: (exercise: ExerciseDefinition) => void | Promise<void>;
-}
-
-export type CustomExerciseStoreItem = ExerciseDefinition;

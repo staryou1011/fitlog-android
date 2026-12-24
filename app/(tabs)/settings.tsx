@@ -4,20 +4,20 @@ import * as IntentLauncher from 'expo-intent-launcher';
 import { ActivityIndicator, Linking, Platform, ScrollView, Switch, Text, TextInput, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Action, colors, errorMessage, ui } from '../_layout';
+import { UpdateModal } from '../../src/components/UpdateModal';
 import { DEFAULT_SETTINGS, getAppSettings, saveAppSettings, type AppSettings } from '../../src/db/database';
+import { buildDownloadUrl, checkLatestRelease, type ReleaseCheckResult } from '../../src/services/githubUpdater';
 
 export const appVersion = Constants.expoConfig?.version ?? '0.1.0';
 
-interface SettingsContentProps {
-  onCheckUpdate?: (settings: AppSettings, currentVersion: string) => Promise<void>;
-}
-
-export function SettingsContent({ onCheckUpdate }: SettingsContentProps) {
+export default function SettingsScreen() {
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
-  const [busy, setBusy] = useState(false);
+  const [operation, setOperation] = useState<'update' | 'settings' | null>(null);
   const [loading, setLoading] = useState(true);
   const [status, setStatus] = useState('');
   const [error, setError] = useState('');
+  const [release, setRelease] = useState<ReleaseCheckResult | null>(null);
+  const busy = operation !== null;
 
   useEffect(() => {
     let live = true;
@@ -32,27 +32,20 @@ export function SettingsContent({ onCheckUpdate }: SettingsContentProps) {
     const githubRepo = settings.githubRepo.trim();
     const mirrorPrefix = settings.mirrorPrefix.trim();
     if (!/^[\w.-]+\/[\w.-]+$/.test(githubRepo)) throw new Error('GitHub 仓库格式为 用户名/仓库名');
-    if (mirrorPrefix) {
-      try {
-        const address = new URL(mirrorPrefix);
-        if (!['https:', 'http:'].includes(address.protocol) || !address.hostname) throw new Error();
-      } catch {
-        throw new Error('镜像代理前缀必须是有效的 HTTP 或 HTTPS 地址');
-      }
-    }
+    buildDownloadUrl('https://github.com', mirrorPrefix);
     return { ...settings, githubRepo, mirrorPrefix };
   }
 
-  async function run(operation: () => Promise<void>) {
+  async function run(action: () => Promise<void>, kind: 'update' | 'settings' = 'settings') {
     setError('');
     setStatus('');
-    setBusy(true);
+    setOperation(kind);
     try {
-      await operation();
+      await action();
     } catch (reason) {
       setError(errorMessage(reason));
     } finally {
-      setBusy(false);
+      setOperation(null);
     }
   }
 
@@ -61,6 +54,16 @@ export function SettingsContent({ onCheckUpdate }: SettingsContentProps) {
     await saveAppSettings(value);
     setSettings(value);
     setStatus('已保存');
+  }
+
+  async function checkUpdate() {
+    const result = await checkLatestRelease({ repo: settings.githubRepo, currentVersion: appVersion });
+    if (result.hasUpdate) {
+      setRelease(result);
+      setStatus(`发现新版本 ${result.latestVersion}`);
+    } else {
+      setStatus(`已是最新版本（v${result.currentVersion}）`);
+    }
   }
 
   async function openBatterySettings() {
@@ -87,10 +90,12 @@ export function SettingsContent({ onCheckUpdate }: SettingsContentProps) {
           <TextInput value={settings.mirrorPrefix} onChangeText={(mirrorPrefix) => setSettings({ ...settings, mirrorPrefix })}
             keyboardType="url" autoCapitalize="none" autoCorrect={false} editable={!loading && !busy}
             placeholder="留空使用 GitHub" placeholderTextColor={colors.muted} style={ui.input} />
-          <Action disabled={busy || loading} onPress={() => void run(async () => {
-            if (onCheckUpdate) await onCheckUpdate(cleanSettings(), appVersion);
-            else setStatus('更新检查将在发布集成后启用。');
-          })}>检查更新</Action>
+          <Action disabled={busy || loading} onPress={() => void run(checkUpdate, 'update')}>
+            {operation === 'update' ? '正在检查更新…' : '检查更新'}
+          </Action>
+          {operation === 'update' && <ActivityIndicator accessibilityLabel="正在检查更新" color={colors.accent} />}
+          {!!error && <Text accessibilityLiveRegion="polite" style={ui.warning}>{error}</Text>}
+          {!!status && <Text accessibilityLiveRegion="polite" style={ui.accent}>{status}</Text>}
         </View>
         <View style={ui.card}>
           <Text style={ui.heading}>训练提醒</Text>
@@ -104,16 +109,15 @@ export function SettingsContent({ onCheckUpdate }: SettingsContentProps) {
           {Platform.OS === 'android' && <Action disabled={busy} onPress={() => void run(openBatterySettings)}>打开电池优化设置</Action>}
         </View>
         {loading && <ActivityIndicator color={colors.accent} />}
-        {!!error && <Text accessibilityLiveRegion="polite" style={ui.warning}>{error}</Text>}
-        {!!status && <Text accessibilityLiveRegion="polite" style={ui.accent}>{status}</Text>}
         <Action primary disabled={busy || loading} onPress={() => void run(save)}>保存设置</Action>
       </ScrollView>
+      <UpdateModal
+        visible={release !== null}
+        release={release}
+        onClose={() => setRelease(null)}
+        mirrorPrefix={settings.mirrorPrefix}
+        onMirrorPrefixChange={(mirrorPrefix) => setSettings((current) => ({ ...current, mirrorPrefix }))}
+      />
     </SafeAreaView>
   );
-}
-
-export default function SettingsScreen() {
-  // 集成时在此调用 checkLatestRelease({ repo: settings.githubRepo, currentVersion })，
-  // 将结果和 settings.mirrorPrefix 传入 UpdateModal，并把调用传给 SettingsContent.onCheckUpdate。
-  return <SettingsContent />;
 }
