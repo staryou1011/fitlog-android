@@ -6,6 +6,7 @@ import * as Sharing from 'expo-sharing';
 import { router, useFocusEffect, useLocalSearchParams } from 'expo-router';
 import { ActivityIndicator, Animated, Easing, Modal, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
+import { DashboardQuickLink } from '../../src/components/DashboardQuickLink';
 import { PlanEditorModal } from '../../src/components/PlanEditorModal';
 import { useExerciseCatalog } from '../../src/components/ExercisePickerModal';
 import { getAllExercises } from '../../src/data/exerciseLibrary';
@@ -154,6 +155,7 @@ export default function TodayScreen() {
     <SafeAreaView style={ui.screen} edges={['top', 'left', 'right']}>
       <ScrollView ref={scroll} contentContainerStyle={ui.content} keyboardShouldPersistTaps="handled">
         <Text style={ui.title}>今日训练</Text>
+        <DashboardQuickLink />
         <View style={[ui.card, styles.hero]}>
           <View style={ui.row}>
             <View style={styles.heroIcon}><MaterialCommunityIcons name="dumbbell" size={26} color={colors.accent} /></View>

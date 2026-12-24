@@ -277,7 +277,7 @@ function goBack() {
 }
 
 export default function WorkoutScreen() {
-  const { dayId, planId } = useLocalSearchParams<{ dayId: string; planId?: string }>();
+  const { dayId, planId, workoutDate } = useLocalSearchParams<{ dayId: string; planId?: string; workoutDate?: string }>();
   const [session, setSession] = useState<WorkoutSession | null>(null);
   const current = useRef<WorkoutSession | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
@@ -308,7 +308,7 @@ export default function WorkoutScreen() {
     const load = async () => {
       if (!dayId) throw new Error('找不到训练日');
       const [record, settings] = await Promise.all([
-        planId ? startWorkout(planId, dayId) : getActiveWorkout(),
+        planId ? startWorkout(planId, dayId, workoutDate) : getActiveWorkout(),
         getAppSettings(),
       ]);
       if (!record) throw new Error('没有需要恢复的训练');
@@ -321,7 +321,7 @@ export default function WorkoutScreen() {
     };
     void load().catch((reason) => { if (live) setError(errorMessage(reason)); });
     return () => { live = false; };
-  }, [attempt, dayId, planId]);
+  }, [attempt, dayId, planId, workoutDate]);
 
   useEffect(() => {
     if (!keepAwake || !session || session.ended_at) return;

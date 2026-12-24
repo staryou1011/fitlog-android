@@ -2,6 +2,8 @@ import type { SQLiteDatabase } from 'expo-sqlite';
 import { DEFAULT_PLAN } from '../data/defaultPlan';
 import { BUILTIN_EXERCISES } from '../data/exerciseLibrary';
 import { correctRest, type ActiveRest } from '../services/restTimer';
+import { isDashboardDate, localDateKey } from '../services/dashboardDates';
+import type { DailyDashboardEntry, DashboardFeedV1, DashboardSource, DashboardSyncState } from '../types/dashboardFeed';
 import type {
   DayType, LoggedCardioV1, LoggedSetV1, PlanDay, PlanExercise, PlanSetTemplate, SetType, WorkoutPlanV1,
 } from '../types/workout';
@@ -147,19 +149,14 @@ export function groupPyramidSets<T>(sets: readonly T[]): T[][] {
 }
 
 export function createWorkoutSession(
-  day: PlanDay, sessionId: string, sourcePlanId: string | null, start = new Date(),
+  day: PlanDay, sessionId: string, sourcePlanId: string | null, start = new Date(), date = localDateKey(start),
 ): WorkoutSession {
-  const localDate = [
-    String(start.getFullYear()).padStart(4, '0'),
-    String(start.getMonth() + 1).padStart(2, '0'),
-    String(start.getDate()).padStart(2, '0'),
-  ].join('-');
   return {
     session_id: sessionId,
     source_plan_id: sourcePlanId,
     day_id: day.day_id,
     title: day.title,
-    date: localDate,
+    date,
     timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
     round: day.round,
     day_type: day.day_type,
@@ -219,6 +216,11 @@ const schema = `
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
   );
+  CREATE TABLE IF NOT EXISTS dashboard_days (
+    date TEXT PRIMARY KEY,
+    body TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS workout_calendar_date ON workout_sessions(json_extract(body, '$.date'));
 `;
 
 let dbPromise: Promise<SQLiteDatabase> | undefined;
@@ -466,15 +468,19 @@ export function getWorkoutSession(sessionId: string): Promise<WorkoutSession | n
   return access((db) => readSession(db, sessionId));
 }
 
-export function startWorkout(planId: string, dayId: string): Promise<WorkoutSession> {
+export function startWorkout(planId: string, dayId: string, date?: string): Promise<WorkoutSession> {
   return access(async (db) => {
     const active = await readSession(db, null);
-    if (active) return active;
+    if (active) {
+      if (date && (active.date !== date || active.day_id !== dayId)) throw new Error('请先结束正在进行的训练');
+      return active;
+    }
+    if (date && !isDashboardDate(date)) throw new Error('训练日期无效');
     const [entry] = await readPlans(db, planId);
     const day = entry?.plan.days.find((item) => item.day_id === dayId);
     if (!day) throw new Error('找不到这个训练日');
 
-    const session = createWorkoutSession(day, await randomId(db), entry.isFree ? null : planId);
+    const session = createWorkoutSession(day, await randomId(db), entry.isFree ? null : planId, new Date(), date);
     await db.withTransactionAsync(async () => {
       await db.runAsync('INSERT INTO workout_sessions VALUES (?, ?, ?, ?)',
         session.session_id, session.started_at, null, serializeSession(session));
@@ -584,5 +590,135 @@ export function getAppSettings(): Promise<AppSettings> {
 export function saveAppSettings(settings: AppSettings): Promise<void> {
   return access(async (db) => {
     await db.runAsync('INSERT OR REPLACE INTO app_settings VALUES (?, ?)', 'preferences', JSON.stringify(settings));
+  });
+}
+
+export const DEFAULT_DASHBOARD_SOURCE: DashboardSource = {
+  mode: 'url', url: '', repo: '', branch: '', path: '', autoSync: true,
+};
+const defaultDashboardState: DashboardSyncState = {
+  preview: true, lastSyncedAt: null, etag: null, error: null, coachNote: null, period: null,
+};
+
+async function readDashboardSetting<T>(db: SQLiteDatabase, key: string, defaults: T): Promise<T> {
+  const row = await db.getFirstAsync<{ value: string }>('SELECT value FROM app_settings WHERE key = ?', key);
+  return row ? { ...defaults, ...JSON.parse(row.value) } : { ...defaults };
+}
+
+async function readDashboardState(db: SQLiteDatabase) {
+  return readDashboardSetting(db, 'dashboard-sync', defaultDashboardState);
+}
+
+async function updateDashboardState(db: SQLiteDatabase, patch: Partial<DashboardSyncState>) {
+  const state = { ...await readDashboardState(db), ...patch };
+  await db.runAsync('INSERT OR REPLACE INTO app_settings VALUES (?, ?)', 'dashboard-sync', JSON.stringify(state));
+}
+
+export function getDashboardSource() {
+  return access((db) => readDashboardSetting(db, 'dashboard-source', DEFAULT_DASHBOARD_SOURCE));
+}
+
+export function saveDashboardSource(source: DashboardSource, resetEtag: boolean) {
+  return access((db) => db.withTransactionAsync(async () => {
+    await db.runAsync('INSERT OR REPLACE INTO app_settings VALUES (?, ?)', 'dashboard-source', JSON.stringify(source));
+    if (resetEtag) await updateDashboardState(db, { etag: null, error: null });
+  }));
+}
+
+export function getDashboardSyncInfo() {
+  return access(async (db) => {
+    const state = await readDashboardState(db);
+    const row = await db.getFirstAsync<{ count: number }>('SELECT COUNT(*) AS count FROM dashboard_days');
+    return { ...state, count: row?.count ?? 0 };
+  });
+}
+
+export function saveDashboardFeed(feed: DashboardFeedV1 | null, patch: Partial<DashboardSyncState>) {
+  return access((db) => db.withTransactionAsync(async () => {
+    if (feed) {
+      for (const entry of Object.values(feed.days)) {
+        await db.runAsync(
+          `INSERT INTO dashboard_days (date, body) VALUES (?, ?)
+           ON CONFLICT(date) DO UPDATE SET body = excluded.body`, entry.date, JSON.stringify(entry),
+        );
+      }
+      if (feed.coach_note !== undefined) patch = { ...patch, coachNote: feed.coach_note };
+      if (feed.period_summary !== undefined) patch = { ...patch, period: feed.period_summary };
+    }
+    await updateDashboardState(db, patch);
+  }));
+}
+
+export function clearDashboardCache() {
+  return access((db) => db.withTransactionAsync(async () => {
+    await db.runAsync('DELETE FROM dashboard_days');
+    await updateDashboardState(db, { ...defaultDashboardState, preview: false });
+  }));
+}
+
+export function getDashboardDays(first: string, last = first) {
+  return access(async (db) => {
+    const rows = await db.getAllAsync<{ body: string }>(
+      'SELECT body FROM dashboard_days WHERE date BETWEEN ? AND ? ORDER BY date', first, last,
+    );
+    return rows.map(({ body }) => JSON.parse(body) as DailyDashboardEntry);
+  });
+}
+
+type CalendarWorkout = Pick<WorkoutSession, 'date' | 'day_type' | 'day_id' | 'ended_at'>;
+
+export function getDashboardCalendarWorkouts(first: string, last: string) {
+  return access((db) => db.getAllAsync<CalendarWorkout>(`
+    SELECT json_extract(body, '$.date') AS date, json_extract(body, '$.day_type') AS day_type,
+      json_extract(body, '$.day_id') AS day_id, ended_at
+    FROM workout_sessions WHERE json_extract(body, '$.date') BETWEEN ? AND ?
+    ORDER BY ended_at IS NULL DESC, started_at DESC, session_id
+  `, first, last));
+}
+
+export function getDashboardDayWorkouts(date: string, dayId: string | null, useNextPlanDay: boolean) {
+  return access(async (db) => {
+    const rows = await db.getAllAsync<{ session_id: string }>(`
+      SELECT session_id FROM workout_sessions WHERE json_extract(body, '$.date') = ?
+      ORDER BY ended_at IS NULL DESC, started_at DESC, session_id
+    `, date);
+    const sessions: WorkoutSession[] = [];
+    for (const { session_id } of rows) {
+      const session = await readSession(db, session_id);
+      if (session) sessions.push(session);
+    }
+    const activeWorkout = await db.getFirstAsync<{ session_id: string }>(
+      'SELECT session_id FROM workout_sessions WHERE ended_at IS NULL',
+    );
+    let planId = await readActivePlanId(db);
+    let day: PlanDay | undefined;
+    if (planId && (dayId || useNextPlanDay && !sessions.length)) {
+      const [active] = await readPlans(db, planId);
+      if (dayId) {
+        day = active?.plan.days.find((value) => value.day_id === dayId);
+        if (!day) {
+          const match = await db.getFirstAsync<{ plan_id: string }>(`
+            SELECT p.plan_id FROM plan_days d JOIN plans p USING (plan_id)
+            WHERE d.day_id = ? AND p.is_free = 0 ORDER BY p.created_at DESC, p.plan_id LIMIT 1
+          `, dayId);
+          if (match) {
+            planId = match.plan_id;
+            const [plan] = await readPlans(db, planId);
+            day = plan?.plan.days.find((value) => value.day_id === dayId);
+          }
+        }
+      } else if (active?.plan.days.length) {
+        const recent = await db.getFirstAsync<{ day_id: string }>(`
+          SELECT json_extract(s.body, '$.day_id') AS day_id FROM workout_sessions s
+          JOIN plan_days d ON d.plan_id = ? AND d.day_id = json_extract(s.body, '$.day_id')
+          WHERE s.ended_at IS NOT NULL AND json_extract(s.body, '$.source_plan_id') = d.plan_id
+            AND json_extract(s.body, '$.date') <= ?
+          ORDER BY s.ended_at DESC, s.session_id LIMIT 1
+        `, planId, date);
+        const index = active.plan.days.findIndex((value) => value.day_id === recent?.day_id);
+        day = active.plan.days[(index + 1) % active.plan.days.length];
+      }
+    }
+    return { sessions, planned: day && planId ? { planId, day } : null, hasActiveWorkout: Boolean(activeWorkout) };
   });
 }

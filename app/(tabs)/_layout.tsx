@@ -25,11 +25,15 @@ export default function TabsLayout() {
       tabBarInactiveTintColor: colors.muted,
       tabBarStyle: { height: 61 + bottom, backgroundColor: colors.panel, borderTopColor: colors.border, paddingTop: 4 },
       tabBarItemStyle: { minHeight: 48, paddingBottom: 4 },
-      tabBarLabelStyle: { fontSize: 12, fontWeight: '700' },
+      tabBarLabelStyle: { fontSize: 11, fontWeight: '700' },
     }}>
       <Tabs.Screen name="index" options={{
         title: '今日训练',
         tabBarIcon: tabIcon('dumbbell'),
+      }} />
+      <Tabs.Screen name="dashboard" options={{
+        title: '看板日历',
+        tabBarIcon: tabIcon('calendar-month-outline'),
       }} />
       <Tabs.Screen name="exercises" options={{
         title: '动作库',

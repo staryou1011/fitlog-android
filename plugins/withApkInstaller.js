@@ -1,4 +1,4 @@
-const { withAndroidManifest } = require('expo/config-plugins');
+const { AndroidConfig, withAndroidManifest } = require('expo/config-plugins');
 
 const permissions = [
   'android.permission.REQUEST_INSTALL_PACKAGES',
@@ -9,6 +9,9 @@ const permissions = [
 module.exports = function withApkInstaller(config) {
   return withAndroidManifest(config, (config) => {
     const manifest = config.modResults.manifest;
+    // User-entered LAN IPs cannot be enumerated at build time. The feed service
+    // limits direct HTTP endpoints to local addresses and uses platform TLS for HTTPS.
+    AndroidConfig.Manifest.getMainApplicationOrThrow(config.modResults).$['android:usesCleartextTraffic'] = 'true';
     const declared = manifest['uses-permission'] ??= [];
     const declaredNames = new Set(declared.map((permission) => permission.$['android:name']));
     for (const name of permissions) {

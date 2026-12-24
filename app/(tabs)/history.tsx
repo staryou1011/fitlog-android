@@ -1,6 +1,6 @@
-import { useCallback, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import MaterialCommunityIcons from '@expo/vector-icons/MaterialCommunityIcons';
-import { router, useFocusEffect } from 'expo-router';
+import { router, useFocusEffect, useLocalSearchParams } from 'expo-router';
 import { ActivityIndicator, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Action, Badge, colors, confirmDelete, errorMessage, ui } from '../../src/theme/theme';
@@ -31,6 +31,7 @@ function repsDifference(template: PlanSetTemplate, actual: number | null) {
 }
 
 export default function HistoryScreen() {
+  const { session: requestedSession, detail } = useLocalSearchParams<{ session?: string; detail?: string }>();
   const [history, setHistory] = useState<SessionSummary[]>([]);
   const [session, setSession] = useState<WorkoutSession | null>(null);
   const [expanded, setExpanded] = useState('');
@@ -42,6 +43,9 @@ export default function HistoryScreen() {
   const [edit, setEdit] = useState<{ exerciseKey: string; setKey: string; text: string } | null>(null);
   const selected = useRef('');
   const deleteLock = useRef(false);
+  const scroll = useRef<ScrollView>(null);
+  const positions = useRef(new Map<string, number>());
+  const opened = useRef('');
 
   useFocusEffect(useCallback(() => {
     setLoading(true);
@@ -53,8 +57,7 @@ export default function HistoryScreen() {
     return () => { live = false; };
   }, []));
 
-  async function toggle(id: string) {
-    const next = selected.current === id ? '' : id;
+  const openSession = useCallback(async (next: string) => {
     selected.current = next;
     setExpanded(next);
     setError('');
@@ -70,7 +73,19 @@ export default function HistoryScreen() {
         if (selected.current === next) setError(errorMessage(reason));
       }
     }
-  }
+  }, []);
+
+  useEffect(() => {
+    if (loading || !requestedSession || !detail || opened.current === detail) return;
+    opened.current = detail;
+    if (history.some(({ session_id }) => session_id === requestedSession)) {
+      void openSession(requestedSession);
+      const y = positions.current.get(requestedSession);
+      if (y !== undefined) scroll.current?.scrollTo({ y, animated: true });
+    } else {
+      setError('找不到这次训练记录');
+    }
+  }, [detail, history, loading, openSession, requestedSession]);
 
   async function share(id: string) {
     setError('');
@@ -131,7 +146,7 @@ export default function HistoryScreen() {
 
   return (
     <SafeAreaView style={ui.screen} edges={['top', 'left', 'right']}>
-      <ScrollView contentContainerStyle={ui.content} keyboardShouldPersistTaps="handled">
+      <ScrollView ref={scroll} contentContainerStyle={ui.content} keyboardShouldPersistTaps="handled">
         <Text style={ui.title}>训练历史</Text>
         <View style={[ui.card, styles.overview]}>
           <View style={ui.row}>
@@ -164,7 +179,14 @@ export default function HistoryScreen() {
           const [year, month, day] = item.date.split('-');
           const minutes = Math.max(0, Math.round((Date.parse(item.ended_at ?? item.started_at) - Date.parse(item.started_at)) / 60000));
           return (
-            <View key={item.session_id} style={ui.card}>
+            <View key={item.session_id} style={ui.card} onLayout={({ nativeEvent }) => {
+              const known = positions.current.has(item.session_id);
+              const y = nativeEvent.layout.y;
+              positions.current.set(item.session_id, y);
+              if (!known && requestedSession === item.session_id && opened.current === detail) {
+                scroll.current?.scrollTo({ y, animated: true });
+              }
+            }}>
               <View style={ui.row}>
                 <View style={styles.calendar}>
                   <Text style={ui.label}>{Number(month)} 月</Text>
@@ -182,7 +204,7 @@ export default function HistoryScreen() {
               </View>
               <View style={ui.wrap}>
                 <Action icon={active ? 'chevron-up' : 'chevron-down'} disabled={saving || deleting}
-                  onPress={() => void toggle(item.session_id)}>{active ? '收起详情' : '查看详情'}</Action>
+                  onPress={() => void openSession(active ? '' : item.session_id)}>{active ? '收起详情' : '查看详情'}</Action>
                 <Action icon="share-variant-outline" disabled={sharing || saving || deleting}
                   onPress={() => void share(item.session_id)}>导出 JSON</Action>
                 {(!active || !session) && <Action danger icon="trash-can-outline" disabled={sharing || saving || deleting}

@@ -4,6 +4,7 @@ import { Stack } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import { ActivityIndicator, Text, View } from 'react-native';
 import { initializeDatabase } from '../src/db/database';
+import { DashboardFeedProvider } from '../src/hooks/useDashboardFeed';
 import { initializeRestNotifications } from '../src/hooks/useRestTimer';
 import { Action, colors, errorMessage, ui } from '../src/theme/theme';
 
@@ -33,10 +34,13 @@ export default function RootLayout() {
     <ThemeProvider value={theme}>
       <StatusBar style="light" />
       {ready ? (
-        <Stack screenOptions={{ headerShown: false, contentStyle: { backgroundColor: colors.bg } }}>
-          <Stack.Screen name="(tabs)" />
-          <Stack.Screen name="workout/[dayId]" />
-        </Stack>
+        <DashboardFeedProvider>
+          <Stack screenOptions={{ headerShown: false, contentStyle: { backgroundColor: colors.bg } }}>
+            <Stack.Screen name="(tabs)" />
+            <Stack.Screen name="day/[date]" />
+            <Stack.Screen name="workout/[dayId]" />
+          </Stack>
+        </DashboardFeedProvider>
       ) : (
         <View style={[ui.screen, ui.center]}>
           {error ? <>

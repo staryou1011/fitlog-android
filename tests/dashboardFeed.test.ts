@@ -1,0 +1,311 @@
+import { randomUUID } from 'node:crypto';
+import initSqlJs, { type Database, type SqlValue } from 'sql.js';
+import {
+  clearDashboardCache, createWorkoutSession, getDashboardCalendarWorkouts, getDashboardDays, getDashboardDayWorkouts,
+  getDashboardSyncInfo, getWorkoutSession, initializeDatabase, listPlans, saveDashboardFeed, startWorkout,
+} from '../src/db/database';
+import { DEFAULT_PLAN } from '../src/data/defaultPlan';
+import { previewEntries } from '../src/data/dashboardPreview';
+import { calendarDates, isDashboardDate, localDateKey, moveDashboardDate, moveDashboardMonth } from '../src/services/dashboardDates';
+import {
+  configureDashboard, dashboardEndpoint, fetchDashboardFeed, importDashboardFeed, parseDashboardFeed,
+  refreshDashboardFeed, restoreDashboardPreview,
+} from '../src/services/dashboardFeed';
+import { calendarTraining, macroShares, mergeDashboardTraining, nutritionWithSwaps } from '../src/services/dashboardView';
+import type { DashboardFeedV1, DashboardSource } from '../src/types/dashboardFeed';
+
+let mockSqlite: Database;
+const mockSecrets = new Map<string, string>();
+
+function readRows(sql: string, params: SqlValue[]) {
+  const query = mockSqlite.prepare(sql, params);
+  try {
+    const rows = [];
+    while (query.step()) rows.push(query.getAsObject());
+    return rows;
+  } finally {
+    query.free();
+  }
+}
+
+jest.mock('expo-sqlite', () => ({
+  openDatabaseAsync: async () => ({
+    execAsync: async (sql: string) => { mockSqlite.run(sql); },
+    getFirstAsync: async (sql: string, ...params: SqlValue[]) => readRows(sql, params)[0] ?? null,
+    getAllAsync: async (sql: string, ...params: SqlValue[]) => readRows(sql, params),
+    runAsync: async (sql: string, ...params: SqlValue[]) => {
+      mockSqlite.run(sql, params);
+      return { changes: mockSqlite.getRowsModified() };
+    },
+    withTransactionAsync: async (fn: () => Promise<void>) => {
+      mockSqlite.run('BEGIN');
+      try {
+        await fn();
+        mockSqlite.run('COMMIT');
+      } catch (error) {
+        mockSqlite.run('ROLLBACK');
+        throw error;
+      }
+    },
+    closeAsync: async () => { mockSqlite.close(); },
+  }),
+}));
+
+jest.mock('expo-secure-store', () => ({
+  getItemAsync: async (key: string) => mockSecrets.get(key) ?? null,
+  setItemAsync: async (key: string, value: string) => { mockSecrets.set(key, value); },
+  deleteItemAsync: async (key: string) => { mockSecrets.delete(key); },
+}));
+
+const date = '2024-02-29';
+const previous = '2024-02-28';
+const sampleDay = previewEntries(date)[0];
+const sample: DashboardFeedV1 = {
+  schema_version: 'dashboard-feed.v1',
+  feed_id: 'test-dashboard',
+  generated_at: '2024-02-29T09:25:00+08:00',
+  coach_note: '测试面板',
+  days: { [date]: sampleDay },
+};
+const source: DashboardSource = {
+  mode: 'url', url: 'https://example.test/feed.json', repo: '', branch: '', path: '', autoSync: true,
+};
+
+function response(body: unknown, { status = 200, etag = 'W/"response"', url }: {
+  status?: number; etag?: string; url?: string;
+} = {}) {
+  return {
+    status, ok: status >= 200 && status < 300, url,
+    headers: { get: (name: string) => name === 'etag' ? etag : null },
+    text: jest.fn(async () => JSON.stringify(body)),
+  };
+}
+
+describe('dashboard-feed.v1 schema', () => {
+  test('round-trips a UTF-8 feed and accepts omitted or nullable optional fields', () => {
+    expect(parseDashboardFeed('\uFEFF' + JSON.stringify(sample))).toEqual(sample);
+    const minimal = { ...sample, coach_note: null, days: { [date]: { date, nutrition: null } } };
+    expect(parseDashboardFeed(JSON.stringify(minimal))).toEqual(minimal);
+    expect(parseDashboardFeed(JSON.stringify({ ...sample, days: {} })).days).toEqual({});
+  });
+
+  test.each([
+    ['invalid JSON', '{'],
+    ['unsupported version', JSON.stringify({ ...sample, schema_version: 'dashboard-feed.v2' })],
+    ['invalid timestamp', JSON.stringify({ ...sample, generated_at: '2024-02-30T09:00:00Z' })],
+    ['mismatched date', JSON.stringify({ ...sample, days: { [previous]: sampleDay } })],
+    ['array instead of date map', JSON.stringify({ ...sample, days: [] })],
+    ['negative nutrition', JSON.stringify({ ...sample, days: { [date]: {
+      ...sampleDay, nutrition: { ...sampleDay.nutrition, target_kcal: -100 },
+    } } })],
+    ['wrong nested field type', JSON.stringify({ ...sample, days: { [date]: {
+      ...sampleDay, nutrition: { ...sampleDay.nutrition, meals: [{ ...sampleDay.nutrition!.meals[0], items: ['rice'] }] },
+    } } })],
+  ])('rejects %s', (_, input) => {
+    expect(() => parseDashboardFeed(input)).toThrow();
+  });
+
+  test('preserves missing logged amounts as null and keeps planned nutrition numeric', () => {
+    const base = sampleDay.nutrition!;
+    const logged = { kcal: 410, protein_g: null, carbs_g: null, fat_g: null, is_complete: false };
+    function wrap(nutrition: unknown) {
+      return JSON.stringify({ ...sample, days: { [date]: { ...sampleDay, nutrition } } });
+    }
+    expect(parseDashboardFeed(wrap({ ...base, logged_totals: logged })).days[date].nutrition?.logged_totals).toEqual(logged);
+    const complete = { kcal: 410, protein_g: 30, carbs_g: 50, fat_g: 10 };
+    expect(parseDashboardFeed(wrap({ ...base, logged_totals: complete })).days[date].nutrition?.logged_totals).toEqual(complete);
+    expect(() => parseDashboardFeed(wrap({ ...base, planned_totals: { ...base.planned_totals, protein_g: null } }))).toThrow();
+    expect(() => parseDashboardFeed(wrap({ ...base, logged_totals: { kcal: null } }))).toThrow();
+    expect(parseDashboardFeed(wrap({ ...base, logged_totals: { ...logged, kcal: null } })).days[date].nutrition?.logged_totals?.kcal).toBeNull();
+  });
+});
+
+describe('feed transport', () => {
+  test('fetches HTTPS JSON, with a caller-supplied bearer and ETag', async () => {
+    const fetcher = jest.fn(async () => response(sample));
+    const token = randomUUID();
+    await expect(fetchDashboardFeed(dashboardEndpoint(source)!, { fetcher, token, etag: '"earlier"' }))
+      .resolves.toEqual({ feed: sample, etag: 'W/"response"' });
+    expect(fetcher).toHaveBeenCalledWith(source.url, expect.objectContaining({
+      credentials: 'omit',
+      headers: expect.objectContaining({ Accept: 'application/json', Authorization: 'Bearer ' + token, 'If-None-Match': '"earlier"' }),
+    }));
+  });
+
+  test('accepts private LAN HTTP and protects the public HTTPS configuration', () => {
+    expect(dashboardEndpoint({ ...source, url: 'http://192.168.0.12:8787/dashboard-feed.json' })?.protocol).toBe('http:');
+    expect(dashboardEndpoint({ ...source, url: 'http://10.0.2.2:8787/dashboard-feed.json' })?.hostname).toBe('10.0.2.2');
+    expect(() => dashboardEndpoint({ ...source, url: 'http://8.8.8.8/file' })).toThrow('HTTPS');
+    expect(() => dashboardEndpoint({ ...source, url: 'ftp://example.test/file' })).toThrow();
+    expect(() => dashboardEndpoint({ ...source, url: 'https://example.test@example.org/file' })).toThrow();
+  });
+
+  test.each(['raw', 'base64'])('reads GitHub Contents API %s and preserves Chinese text', async (encoding) => {
+    const endpoint = dashboardEndpoint({ ...source, mode: 'github', repo: 'owner/repo', branch: 'feature/feed',
+      path: 'weekly/营养计划.json' })!;
+    const encoded = Buffer.from(JSON.stringify(sample), 'utf8').toString('base64').match(/.{1,60}/g)!.join('\n');
+    const fetcher = jest.fn(async () => response(encoding === 'raw' ? sample : { encoding, content: encoded }));
+    const token = randomUUID();
+    await expect(fetchDashboardFeed(endpoint, { fetcher, token })).resolves.toHaveProperty('feed', sample);
+    expect(fetcher).toHaveBeenCalledWith(
+      'https://api.github.com/repos/owner/repo/contents/weekly/%E8%90%A5%E5%85%BB%E8%AE%A1%E5%88%92.json?ref=feature%2Ffeed',
+      expect.objectContaining({ headers: expect.objectContaining({
+        Accept: 'application/vnd.github.raw+json', Authorization: 'Bearer ' + token,
+      }) }),
+    );
+  });
+
+  test('handles ETags without reading a 304 body and reports HTTP failures', async () => {
+    const notModified = response(null, { status: 304, etag: '"tag"' });
+    await expect(fetchDashboardFeed(dashboardEndpoint(source)!, { etag: '"tag"', fetcher: async () => notModified }))
+      .resolves.toEqual({ feed: null, etag: '"tag"' });
+    expect(notModified.text).not.toHaveBeenCalled();
+    await expect(fetchDashboardFeed(dashboardEndpoint(source)!, { fetcher: async () => response(null, { status: 403 }) }))
+      .rejects.toThrow('访问权限');
+    await expect(fetchDashboardFeed(dashboardEndpoint(source)!, { fetcher: async () => response(sample, {
+      url: 'https://other.example.test/feed.json',
+    }) })).rejects.toThrow('重定向');
+  });
+
+  test('times out a pending response body and aborts the request', async () => {
+    let signal: AbortSignal | undefined;
+    await expect(fetchDashboardFeed(dashboardEndpoint(source)!, {
+      timeoutMs: 10,
+      fetcher: async (_url, options) => {
+        signal = options.signal;
+        return { ...response(sample), text: () => new Promise<string>(() => {}) };
+      },
+    })).rejects.toThrow('超时');
+    expect(signal?.aborted).toBe(true);
+  });
+});
+
+describe('calendar and nutrition display', () => {
+  test('aligns Monday–Sunday, including February leap day and the adjacent month', () => {
+    const grid = calendarDates('2024-02');
+    expect(grid.slice(0, 7)).toEqual([
+      '2024-01-29', '2024-01-30', '2024-01-31', '2024-02-01', '2024-02-02', '2024-02-03', '2024-02-04',
+    ]);
+    expect(grid.slice(-7)).toEqual([
+      '2024-02-26', '2024-02-27', '2024-02-28', '2024-02-29', '2024-03-01', '2024-03-02', '2024-03-03',
+    ]);
+    expect(isDashboardDate('2025-02-29')).toBe(false);
+    expect(calendarDates('2021-02')).toHaveLength(28);
+    expect(calendarDates('2026-08')).toHaveLength(42);
+    expect(moveDashboardDate('2024-03-01', -1)).toBe(date);
+    expect(moveDashboardMonth('2026-12', 1)).toBe('2027-01');
+  });
+
+  test('recomputes the plan for meal swaps while preserving its baseline calibration', () => {
+    const nutrition = sampleDay.nutrition!;
+    const swapped = nutritionWithSwaps(nutrition, new Set([1]));
+    expect(swapped).toEqual({ kcal: 1790, protein_g: 104, carbs_g: 218, fat_g: 56 });
+    expect(macroShares(swapped).reduce((sum, share) => sum + share, 0)).toBe(100);
+    expect(macroShares({ kcal: 0, protein_g: 0, carbs_g: 0, fat_g: 0 })).toEqual([0, 0, 0]);
+    expect(nutritionWithSwaps(nutrition, new Set())).toEqual(nutrition.planned_totals);
+  });
+});
+
+describe('SQLite dashboard cache and upgrade', () => {
+  const legacyWorkout = createWorkoutSession(
+    DEFAULT_PLAN.days[0], 'legacy-workout', DEFAULT_PLAN.plan_id, new Date('2024-02-29T09:00:00Z'), date,
+  );
+  legacyWorkout.ended_at = '2024-02-29T09:30:00Z';
+  const originalExercise = legacyWorkout.exercises[0];
+  const originalSet = originalExercise.sets[0];
+  originalSet.log.completed = true;
+
+  beforeAll(async () => {
+    const sqlite = await initSqlJs();
+    mockSqlite = new sqlite.Database();
+    mockSqlite.run(`
+      CREATE TABLE app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE workout_sessions (session_id TEXT PRIMARY KEY, started_at TEXT NOT NULL, ended_at TEXT, body TEXT NOT NULL);
+      CREATE TABLE set_logs (session_id TEXT NOT NULL REFERENCES workout_sessions(session_id) ON DELETE CASCADE,
+        exercise_key TEXT NOT NULL, position INTEGER NOT NULL, body TEXT NOT NULL, PRIMARY KEY (session_id, exercise_key, position));
+      INSERT INTO app_settings VALUES ('unrelated-preference', 'retained');
+    `);
+    mockSqlite.run('INSERT INTO workout_sessions VALUES (?, ?, ?, ?)', [
+      legacyWorkout.session_id, legacyWorkout.started_at, legacyWorkout.ended_at,
+      JSON.stringify({ ...legacyWorkout, exercises: legacyWorkout.exercises.map(({ sets, ...exercise }) => exercise) }),
+    ]);
+    mockSqlite.run('INSERT INTO set_logs VALUES (?, ?, ?, ?)', [legacyWorkout.session_id, originalExercise.key, 0, JSON.stringify(originalSet)]);
+    await initializeDatabase();
+  });
+
+  beforeEach(async () => {
+    await clearDashboardCache();
+  });
+
+  afterAll(() => mockSqlite?.close());
+
+  test('preserves legacy sessions, completed sets, and unrelated settings during the additive migration', async () => {
+    const record = await getWorkoutSession(legacyWorkout.session_id);
+    expect(record?.exercises[0].sets[0]).toEqual(originalSet);
+    expect(readRows('SELECT value FROM app_settings WHERE key = ?', ['unrelated-preference'])).toEqual([{ value: 'retained' }]);
+    expect(await getDashboardCalendarWorkouts(date, date)).toMatchObject([{ day_id: legacyWorkout.day_id, ended_at: legacyWorkout.ended_at }]);
+  });
+
+  test('upserts by date, preserves dates outside payloads, and isolates cache clearing from workouts', async () => {
+    await importDashboardFeed(JSON.stringify({ ...sample, days: { [date]: sampleDay, [previous]: { date: previous } } }));
+    const updated = { ...sampleDay, training: { ...sampleDay.training!, title: '更新的推日' } };
+    await importDashboardFeed(JSON.stringify({ ...sample, days: { [date]: updated } }));
+    expect(await getDashboardDays(previous, date)).toEqual([{ date: previous }, updated]);
+    expect(await getDashboardDays(date)).toEqual([updated]);
+    expect(await getDashboardSyncInfo()).toMatchObject({ preview: false, count: 2 });
+    await restoreDashboardPreview();
+    expect(await getDashboardSyncInfo()).toMatchObject({ preview: true, count: 2 });
+    await clearDashboardCache();
+    expect(await getDashboardDays(previous, date)).toEqual([]);
+    expect(await getWorkoutSession(legacyWorkout.session_id)).not.toBeNull();
+  });
+
+  test('fuses a feed plan with actual local sets and provides the active local plan for starting workouts', async () => {
+    const training = { ...sampleDay.training!, day_id: legacyWorkout.day_id,
+      exercises: [{ exercise_id: originalExercise.exercise_id, name: '推举示例', sets_summary: '3×8' }] };
+    const context = await getDashboardDayWorkouts(date, legacyWorkout.day_id, false);
+    const model = mergeDashboardTraining(training, context);
+    expect(model.status).toBe('completed');
+    expect(model.rows[0].actual?.sets[0].log.completed).toBe(true);
+    expect(model.planned?.day.day_id).toBe(legacyWorkout.day_id);
+    expect(calendarTraining(training, await getDashboardCalendarWorkouts(date, date)))
+      .toMatchObject({ type: '推', completed: true, active: false });
+    const active = (await listPlans()).find((value) => value.isActive)!;
+    const workout = await startWorkout(active.plan.plan_id, active.plan.days[1].day_id, previous);
+    expect(workout.date).toBe(previous);
+    const doing = await getDashboardDayWorkouts(previous, workout.day_id, false);
+    expect(mergeDashboardTraining(undefined, doing)).toMatchObject({ status: 'active', session: { session_id: workout.session_id } });
+    expect(await getDashboardDayWorkouts(localDateKey(), null, true)).toMatchObject({ hasActiveWorkout: true });
+  });
+
+  test('stores the credential separately, revalidates an ETag, and preserves data on connection or schema errors', async () => {
+    const token = randomUUID();
+    await configureDashboard(source, token);
+    expect(JSON.stringify(readRows('SELECT * FROM app_settings', []))).not.toContain(token);
+    expect([...mockSecrets.values()].join(' ')).toContain(token);
+    await expect(refreshDashboardFeed({ fetcher: async () => response(sample) })).resolves.toMatch('同步成功');
+    const fetcher = jest.fn(async () => response(null, { status: 304 }));
+    await expect(refreshDashboardFeed({ fetcher })).resolves.toBe('面板已是最新');
+    expect(fetcher).toHaveBeenCalledWith(source.url, expect.objectContaining({
+      headers: expect.objectContaining({ 'If-None-Match': 'W/"response"', Authorization: 'Bearer ' + token }),
+    }));
+    await expect(refreshDashboardFeed({ fetcher: async () => { throw new TypeError('network'); } })).rejects.toThrow('连接失败');
+    await expect(refreshDashboardFeed({ fetcher: async () => response({ ...sample, days: null }) })).rejects.toThrow('格式有误');
+    expect(await getDashboardDays(date)).toEqual([sampleDay]);
+    expect(await getDashboardSyncInfo()).toMatchObject({ count: 1, etag: 'W/"response"' });
+
+    await configureDashboard({ ...source, url: 'https://next.example.test/feed', autoSync: false });
+    expect([ ...mockSecrets.values() ]).toEqual([]);
+    expect(await getDashboardSyncInfo()).toMatchObject({ etag: null });
+    expect(await refreshDashboardFeed({ automatic: true, fetcher })).toBeNull();
+    expect(await getDashboardDays(date)).toEqual([sampleDay]);
+  });
+
+  test('applies feed metadata updates and retains a prior coach note on partial updates', async () => {
+    await saveDashboardFeed(sample, {});
+    await saveDashboardFeed({ ...sample, coach_note: undefined, period_summary: null, days: {} }, {});
+    expect(await getDashboardSyncInfo()).toMatchObject({ coachNote: sample.coach_note, period: null });
+    await saveDashboardFeed({ ...sample, coach_note: null, days: {} }, {});
+    expect(await getDashboardSyncInfo()).toMatchObject({ coachNote: null });
+  });
+});

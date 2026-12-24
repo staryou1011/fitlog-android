@@ -6,6 +6,7 @@ import { ActivityIndicator, Linking, Platform, ScrollView, Switch, Text, TextInp
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Action, Badge, colors, errorMessage, ui, type IconName } from '../../src/theme/theme';
 import { UpdateModal } from '../../src/components/UpdateModal';
+import { DashboardSyncModal, SyncTime } from '../../src/components/DashboardSync';
 import { DEFAULT_SETTINGS, getAppSettings, saveAppSettings, type AppSettings } from '../../src/db/database';
 import { buildDownloadUrl, checkLatestRelease, getAppVersion, type ReleaseCheckResult } from '../../src/services/githubUpdater';
 
@@ -29,6 +30,7 @@ export default function SettingsScreen() {
   const [status, setStatus] = useState('');
   const [error, setError] = useState('');
   const [release, setRelease] = useState<ReleaseCheckResult | null>(null);
+  const [dashboardSettings, setDashboardSettings] = useState(false);
   const busy = operation !== null;
 
   useEffect(() => {
@@ -111,6 +113,11 @@ export default function SettingsScreen() {
           })}>管理、导入和分享计划</Action>
         </View>
         <View style={ui.card}>
+          <SectionHeading icon="calendar-sync-outline">看板同步</SectionHeading>
+          <SyncTime />
+          <Action icon="cog-outline" onPress={() => setDashboardSettings(true)}>实时更新源与导入</Action>
+        </View>
+        <View style={ui.card}>
           <View style={[ui.row, { justifyContent: 'space-between' }]}>
             <SectionHeading icon="update">版本与更新</SectionHeading>
             <Badge tone="info">v{appVersion}</Badge>
@@ -137,6 +144,7 @@ export default function SettingsScreen() {
           <Text style={ui.muted}>动作示范图来自 Bryl Lim 的 Workout Guide，部分改编自 Everkinetic，采用 CC BY-SA 4.0 许可。</Text>
         </View>
       </ScrollView>
+      <DashboardSyncModal visible={dashboardSettings} onClose={() => setDashboardSettings(false)} />
       <UpdateModal
         visible={release !== null}
         release={release}
