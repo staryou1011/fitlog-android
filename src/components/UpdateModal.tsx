@@ -16,6 +16,7 @@ import {
   type DownloadProgress,
   type ReleaseCheckResult,
 } from '../services/githubUpdater';
+import { colors, tap, ui } from '../theme/theme';
 
 interface UpdateModalProps {
   visible: boolean;
@@ -129,7 +130,7 @@ export function UpdateModal({
                       value={mirror}
                       editable={!busy}
                       placeholder="留空直连 GitHub"
-                      placeholderTextColor="#B2C1B1"
+                      placeholderTextColor={colors.muted}
                       autoCapitalize="none"
                       autoCorrect={false}
                       keyboardType="url"
@@ -171,7 +172,7 @@ export function UpdateModal({
           </View>
           <View style={styles.actions}>
             {canDownload && (
-              <Pressable accessibilityRole="button" disabled={busy} onPress={install} style={[styles.primary, busy && styles.disabled]}>
+              <Pressable accessibilityRole="button" disabled={busy} onPress={() => { tap(); void install(); }} style={[styles.primary, busy && styles.disabled]}>
                 <Text style={styles.primaryText}>
                   {busy ? (percent === 100 ? '正在打开系统安装器…' : '正在下载…') : '立即下载安装'}
                 </Text>
@@ -195,23 +196,23 @@ export function UpdateModal({
 export default UpdateModal;
 
 const styles = StyleSheet.create({
-  overlay: { flex: 1, justifyContent: 'center', alignItems: 'center', padding: 16, backgroundColor: 'rgba(0, 0, 0, 0.54)' },
-  dialog: { width: '100%', maxWidth: 480, maxHeight: '90%', padding: 20, borderRadius: 16, backgroundColor: '#191F1A' },
-  title: { fontSize: 22, fontWeight: '700', color: '#F0F6EF', marginBottom: 14 },
+  overlay: { flex: 1, justifyContent: 'center', alignItems: 'center', padding: 16, backgroundColor: colors.overlay },
+  dialog: { width: '100%', maxWidth: 480, maxHeight: '90%', padding: 20, borderRadius: 20, backgroundColor: colors.panel, borderWidth: 1, borderColor: colors.border },
+  title: { ...ui.heading, marginBottom: 14 },
   scroll: { flexGrow: 0, flexShrink: 1 },
   content: { gap: 8 },
-  text: { color: '#F0F6EF', fontSize: 15, lineHeight: 22 },
-  secondary: { color: '#B2C1B1', fontSize: 14, lineHeight: 20 },
-  label: { color: '#F0F6EF', fontSize: 15, fontWeight: '600', marginTop: 8 },
-  input: { minHeight: 48, borderWidth: 1, borderColor: '#627162', borderRadius: 8, paddingHorizontal: 12, color: '#F0F6EF', backgroundColor: '#101411' },
+  text: ui.text,
+  secondary: ui.muted,
+  label: { ...ui.label, marginTop: 8 },
+  input: ui.input,
   status: { gap: 8 },
-  track: { height: 8, borderRadius: 4, overflow: 'hidden', backgroundColor: '#374337', marginTop: 8 },
-  fill: { height: '100%', backgroundColor: '#D0FA65' },
-  error: { color: '#FFC67D', fontSize: 14, lineHeight: 20 },
+  track: { ...ui.track, marginTop: 8 },
+  fill: ui.progress,
+  error: ui.warning,
   actions: { gap: 6, marginTop: 16 },
-  primary: { minHeight: 48, justifyContent: 'center', alignItems: 'center', borderRadius: 8, backgroundColor: '#D0FA65' },
-  primaryText: { color: '#1C280F', fontSize: 15, fontWeight: '700' },
-  secondaryButton: { minHeight: 44, justifyContent: 'center', alignItems: 'center' },
-  buttonText: { color: '#D0FA65', fontSize: 15, fontWeight: '600' },
+  primary: { minHeight: 48, justifyContent: 'center', alignItems: 'center', borderRadius: 13, backgroundColor: colors.accent },
+  primaryText: { color: colors.onAccent, fontSize: 15, fontWeight: '700' },
+  secondaryButton: { minHeight: 48, justifyContent: 'center', alignItems: 'center', borderRadius: 13, backgroundColor: colors.raised },
+  buttonText: { color: colors.text, fontSize: 15, fontWeight: '600' },
   disabled: { opacity: 0.5 },
 });

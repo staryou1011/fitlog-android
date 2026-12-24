@@ -1,6 +1,23 @@
 import {
-  DAY_TYPES, GRIP_TYPES, LIFT_MODES, LOAD_BASES, type WorkoutPlanV1,
+  DAY_TYPES, GRIP_TYPES, LIFT_MODES, LOAD_BASES, type PlanSetTemplate, type WorkoutPlanV1,
 } from '../types/workout';
+import { DEFAULT_PLAN } from '../data/defaultPlan';
+
+export function planName(plan: WorkoutPlanV1) {
+  return plan.name ?? (plan.plan_id === DEFAULT_PLAN.plan_id ? '推拉腿 · Round 1' : plan.days[0]?.title ?? plan.plan_id);
+}
+
+export function parseTargetReps(input: string): Pick<PlanSetTemplate, 'target_reps' | 'target_reps_range'> {
+  const match = /^(\d+)(?:\s*[-–—~～]\s*(\d+))?$/.exec(input.trim());
+  if (!input.trim()) return { target_reps: null, target_reps_range: null };
+  const min = Number(match?.[1]);
+  const max = Number(match?.[2] ?? match?.[1]);
+  if (!match || !Number.isSafeInteger(min) || !Number.isSafeInteger(max) || min < 1 || max < min) {
+    throw new Error('目标次数请输入正整数或有效范围，例如 8 或 8–12');
+  }
+  return match[2] ? { target_reps: null, target_reps_range: [min, max] }
+    : { target_reps: min, target_reps_range: null };
+}
 
 type Check = (value: unknown, path: string) => void;
 
@@ -159,6 +176,8 @@ const plan = fields({
   days: arrayOf(day, 'day_id', true),
 }, {
   created_by: text,
+  name: nonBlank,
+  round: positive,
   cycle_note: text,
 });
 
@@ -176,6 +195,6 @@ export function parseWorkoutPlan(json: string): WorkoutPlanV1 {
 export async function importWorkoutPlan(json: string): Promise<WorkoutPlanV1> {
   const plan = parseWorkoutPlan(json);
   const { savePlan } = await import('../db/database');
-  await savePlan(plan);
+  await savePlan(plan, true);
   return plan;
 }

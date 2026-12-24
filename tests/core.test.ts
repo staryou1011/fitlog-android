@@ -1,7 +1,8 @@
+import type { DatabaseSync } from 'node:sqlite';
 import { DEFAULT_PLAN } from '../src/data/defaultPlan';
 import { createWorkoutSession, groupPyramidSets } from '../src/db/database';
 import { buildWorkoutLog } from '../src/services/logExport';
-import { parseWorkoutPlan } from '../src/services/planImport';
+import { parseTargetReps, parseWorkoutPlan } from '../src/services/planImport';
 import { correctRest, readRest, recordRest, startRest } from '../src/services/restTimer';
 import type { WorkoutPlanV1 } from '../src/types/workout';
 
@@ -136,5 +137,217 @@ describe('workout-log.v1', () => {
     expect(buildWorkoutLog(session)).toMatchObject({
       session_id: 'sess_free', source_plan_id: null, day_type: '休', duration_min: 0, exercises: [], cardio: [],
     });
+  });
+});
+
+describe('plan editor fields', () => {
+  test('accepts named plans with expanded day types and round metadata in exported JSON', () => {
+    const plan = { ...planCopy(), name: '全身力量训练', round: 3 };
+    plan.days[0] = { ...plan.days[0], day_type: '全身', round: 3 };
+    expect(parseWorkoutPlan(JSON.stringify(plan))).toEqual(plan);
+  });
+
+  test('accepts integer and range targets and rejects invalid entries', () => {
+    expect(parseTargetReps('8')).toEqual({ target_reps: 8, target_reps_range: null });
+    expect(parseTargetReps('8 – 12')).toEqual({ target_reps: null, target_reps_range: [8, 12] });
+    expect(parseTargetReps('')).toEqual({ target_reps: null, target_reps_range: null });
+    expect(() => parseTargetReps('12-8')).toThrow(/目标次数/);
+    expect(() => parseTargetReps('0')).toThrow(/目标次数/);
+  });
+});
+
+type Binding = string | number | null;
+type DatabaseModule = typeof import('../src/db/database');
+
+// Exercise the production SQL on SQLite where node:sqlite is available.
+// The release workflow also runs this suite on Node 20, which lacks that module.
+const nativeSqlite = process.getBuiltinModule?.('node:sqlite');
+const describeSqlite = nativeSqlite ? describe : describe.skip;
+
+describeSqlite('FitLog SQLite CRUD', () => {
+  let sql: DatabaseSync;
+  let db: DatabaseModule;
+
+  beforeEach(async () => {
+    sql = new nativeSqlite!.DatabaseSync(':memory:');
+    jest.resetModules();
+    jest.doMock('expo-sqlite', () => ({
+      openDatabaseAsync: async () => ({
+        execAsync: async (query: string) => sql.exec(query),
+        getFirstAsync: async (query: string, ...parameters: Binding[]) => sql.prepare(query).get(...parameters) ?? null,
+        getAllAsync: async (query: string, ...parameters: Binding[]) => sql.prepare(query).all(...parameters),
+        runAsync: async (query: string, ...parameters: Binding[]) => {
+          const result = sql.prepare(query).run(...parameters);
+          return { changes: Number(result.changes), lastInsertRowId: Number(result.lastInsertRowid) };
+        },
+        closeAsync: async () => sql.close(),
+        withTransactionAsync: async (perform: () => Promise<void>) => {
+          sql.exec('BEGIN');
+          try {
+            await perform();
+            sql.exec('COMMIT');
+          } catch (reason) {
+            sql.exec('ROLLBACK');
+            throw reason;
+          }
+        },
+      }),
+    }));
+    db = await import('../src/db/database');
+    await db.initializeDatabase();
+  });
+
+  afterEach(() => {
+    delete globalThis.__FITLOG_EXERCISE_STORE__;
+    sql.close();
+  });
+
+  function newPlan(id: string, created_at = '2026-12-25T12:00:00Z'): WorkoutPlanV1 {
+    return { ...planCopy(), plan_id: id, name: id, created_at, round: 2 };
+  }
+
+  test('creates an inactive plan, edits its days and exercises, and persists explicit activation', async () => {
+    const created = newPlan('custom-plan');
+    await db.createPlan(created);
+    expect(await db.listPlans()).toEqual([
+      { plan: created, isFree: false, isActive: false },
+      { plan: DEFAULT_PLAN, isFree: false, isActive: true },
+    ]);
+    await expect(db.createPlan(created)).rejects.toThrow(/已存在/);
+    await expect(db.setActivePlan('missing')).rejects.toThrow(/找不到/);
+    await db.setActivePlan(created.plan_id);
+    const edited = {
+      ...created, name: '更新后的计划', days: [{
+        ...created.days[0], title: '更新后的训练日', day_type: '上肢' as const,
+        exercises: created.days[0].exercises.slice(1).map((exercise, i) => ({ ...exercise, order: i + 1 })),
+      }],
+    };
+    await db.savePlan(edited);
+    expect((await db.listPlans()).find(({ isActive }) => isActive)?.plan).toEqual(edited);
+    expect(sql.prepare('SELECT COUNT(*) AS n FROM plan_days WHERE plan_id = ?').get(created.plan_id)?.n).toBe(1);
+    expect(sql.prepare('SELECT COUNT(*) AS n FROM plan_exercises WHERE plan_id = ?').get(created.plan_id)?.n)
+      .toBe(edited.days[0].exercises.length);
+    const active = await db.startWorkout(edited.plan_id, edited.days[0].day_id);
+    expect(active.title).toBe(edited.days[0].title);
+    expect(active.exercises.map(({ exercise_id }) => exercise_id))
+      .toEqual(edited.days[0].exercises.map(({ exercise_id }) => exercise_id));
+  });
+
+  test('rolls back a partial plan update and keeps the existing selection', async () => {
+    const created = newPlan('editable');
+    await db.savePlan(created, true);
+    await expect(db.savePlan({ ...created, name: '无效', days: [created.days[0], created.days[0]] }, true)).rejects.toThrow();
+    expect((await db.listPlans()).find(({ isActive }) => isActive)?.plan).toEqual(created);
+  });
+
+  test('falls back to the newest remaining plan and protects the last plan under queued deletes', async () => {
+    const older = newPlan('older', '2026-12-27T12:00:00Z');
+    const newer = newPlan('newer', '2026-12-28T12:00:00Z');
+    await db.createPlan(older, true);
+    await db.createPlan(newer);
+    const existingSession = await db.startWorkout(older.plan_id, older.days[0].day_id);
+    await db.deletePlan(older.plan_id);
+    expect((await db.listPlans()).find(({ isActive }) => isActive)?.plan.plan_id).toBe(newer.plan_id);
+    expect(await db.getWorkoutSession(existingSession.session_id)).toEqual(existingSession);
+    expect(sql.prepare('SELECT COUNT(*) AS n FROM plan_exercises WHERE plan_id = ?').get(older.plan_id)?.n).toBe(0);
+    const results = await Promise.allSettled([db.deletePlan(DEFAULT_PLAN.plan_id), db.deletePlan(newer.plan_id)]);
+    expect(results.map(({ status }) => status)).toEqual(['fulfilled', 'rejected']);
+    await expect(db.deletePlan(newer.plan_id)).rejects.toThrow(/至少保留一份/);
+    expect(await db.listPlans()).toEqual([{ plan: newer, isFree: false, isActive: true }]);
+  });
+
+  test('removes unfinished and completed workouts with their set rows and updates history stats', async () => {
+    const [day] = DEFAULT_PLAN.days;
+    const active = await db.startWorkout(DEFAULT_PLAN.plan_id, day.day_id);
+    expect(await db.getActiveWorkout()).toEqual(active);
+    await db.deleteWorkoutSession(active.session_id);
+    expect(await db.getActiveWorkout()).toBeNull();
+    expect(sql.prepare('SELECT COUNT(*) AS n FROM set_logs WHERE session_id = ?').get(active.session_id)?.n).toBe(0);
+    await expect(db.saveWorkoutSession(active)).rejects.toThrow(/记录不存在/);
+
+    const completed = await db.startWorkout(DEFAULT_PLAN.plan_id, day.day_id);
+    completed.ended_at = new Date().toISOString();
+    const working = completed.exercises[0].sets.find(({ log }) => log.set_type === '工作组')!;
+    Object.assign(working.log, { completed: true, actual_weight_kg: 25, actual_reps: 8 });
+    await db.saveWorkoutSession(completed);
+    const history = await db.listWorkoutHistory();
+    expect(history[0]).toMatchObject({
+      session_id: completed.session_id, workingSets: 1, completedSets: 1, volumeKg: 200,
+      totalSets: completed.exercises.flatMap(({ sets }) => sets).length,
+    });
+    expect(db.summarizeHistory(history)).toEqual({ total: 1, recent: 1, workingSets: 1 });
+    await db.deleteWorkoutSession(completed.session_id);
+    expect(await db.getWorkoutSession(completed.session_id)).toBeNull();
+    expect(db.summarizeHistory(await db.listWorkoutHistory())).toEqual({ total: 0, recent: 0, workingSets: 0 });
+    expect(sql.prepare('SELECT COUNT(*) AS n FROM set_logs').get()?.n).toBe(0);
+  });
+
+  test('edits and deletes custom exercises in SQLite and a connected fallback store', async () => {
+    const copy = new Map<string, { id: string }>();
+    globalThis.__FITLOG_EXERCISE_STORE__ = {
+      save: async (exercise) => { copy.set(exercise.id, exercise); },
+      remove: async (id) => { copy.delete(id); },
+    };
+    const item = { id: 'custom_test', name: '自制拉力训练' };
+    await db.saveCustomExercise(item);
+    const edited = { ...item, name: '自制绳索训练' };
+    await db.saveCustomExercise(edited);
+    expect(await db.listCustomExercises()).toEqual([edited]);
+    expect(copy.get(item.id)).toEqual(edited);
+    const builtInId = DEFAULT_PLAN.days[0].exercises[0].exercise_id;
+    await expect(db.saveCustomExercise({ id: builtInId })).rejects.toThrow(/内置动作/);
+    await expect(db.deleteCustomExercise(builtInId)).rejects.toThrow(/内置动作/);
+    await db.deleteCustomExercise(item.id);
+    expect(await db.listCustomExercises()).toEqual([]);
+    expect(copy.has(item.id)).toBe(false);
+  });
+
+  test('leaves the SQLite custom exercise intact after a failed fallback delete', async () => {
+    const item = { id: 'custom_retry', name: '自定义' };
+    await db.saveCustomExercise(item);
+    globalThis.__FITLOG_EXERCISE_STORE__ = { remove: async () => { throw new Error('文件无法删除'); } };
+    await expect(db.deleteCustomExercise(item.id)).rejects.toThrow(/文件无法删除/);
+    expect(await db.listCustomExercises()).toEqual([item]);
+    delete globalThis.__FITLOG_EXERCISE_STORE__;
+    await db.deleteCustomExercise(item.id);
+    expect(await db.listCustomExercises()).toEqual([]);
+  });
+
+  test('persists physical set and exercise removal and exports a valid log with a rebuilt set', async () => {
+    const [day] = DEFAULT_PLAN.days;
+    let session = await db.startWorkout(DEFAULT_PLAN.plan_id, day.day_id);
+    const [first, second] = session.exercises;
+    const removed = first.sets[0];
+    removed.log.completed = true;
+    session.activeRest = { completedSetKey: removed.key, ...startRest(90) };
+    await db.saveWorkoutSession(session);
+    session = db.removeWorkoutItem(session, first.key, removed.key);
+    expect(session.activeRest).toBeNull();
+    session = db.removeWorkoutItem(session, second.key);
+    await db.saveWorkoutSession(session);
+    const reopened = await db.getActiveWorkout();
+    expect(reopened).toEqual(session);
+    expect(reopened?.exercises[0].sets.some(({ key }) => key === removed.key)).toBe(false);
+    expect(reopened?.exercises.some(({ key }) => key === second.key)).toBe(false);
+    expect(sql.prepare('SELECT COUNT(*) AS n FROM set_logs WHERE exercise_key = ?').get(second.key)?.n).toBe(0);
+
+    for (const set of session.exercises[0].sets) session = db.removeWorkoutItem(session, first.key, set.key);
+    expect(session.exercises[0].sets).toEqual([]);
+    await db.saveWorkoutSession(session);
+    session = (await db.getActiveWorkout())!;
+    session.exercises[0].sets.push(db.createSessionSet('rebuilt', '工作组', {
+      set_index: 1, target_weight_kg: 25, target_reps: 8,
+    }));
+    session.ended_at = new Date().toISOString();
+    await db.saveWorkoutSession(session);
+    const finished = (await db.getWorkoutSession(session.session_id))!;
+    const json = JSON.parse(JSON.stringify(buildWorkoutLog(finished)));
+    expect(json).toMatchObject({
+      schema_version: 'workout-log.v1', session_id: session.session_id,
+      exercises: [{ exercise_id: first.exercise_id, sets: [{
+        set_index: 1, set_type: '工作组', planned_weight_kg: 25, planned_reps: 8,
+      }] }, ...finished.exercises.slice(1).map(({ exercise_id }) => ({ exercise_id }))],
+    });
+    expect(json.exercises.some(({ exercise_id }: { exercise_id: string }) => exercise_id === second.exercise_id)).toBe(false);
   });
 });

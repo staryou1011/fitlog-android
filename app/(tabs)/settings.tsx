@@ -1,14 +1,27 @@
 import { useEffect, useState } from 'react';
+import MaterialCommunityIcons from '@expo/vector-icons/MaterialCommunityIcons';
 import Constants from 'expo-constants';
 import * as IntentLauncher from 'expo-intent-launcher';
+import { router } from 'expo-router';
 import { ActivityIndicator, Linking, Platform, ScrollView, Switch, Text, TextInput, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { Action, colors, errorMessage, ui } from '../_layout';
+import { Action, Badge, colors, errorMessage, ui, type IconName } from '../../src/theme/theme';
 import { UpdateModal } from '../../src/components/UpdateModal';
 import { DEFAULT_SETTINGS, getAppSettings, saveAppSettings, type AppSettings } from '../../src/db/database';
 import { buildDownloadUrl, checkLatestRelease, type ReleaseCheckResult } from '../../src/services/githubUpdater';
 
 export const appVersion = Constants.expoConfig?.version ?? '0.1.0';
+
+function SectionHeading({ icon, children }: { icon: IconName; children: string }) {
+  return (
+    <View style={ui.row}>
+      <View style={{ padding: 8, borderRadius: 12, backgroundColor: colors.accentWash }}>
+        <MaterialCommunityIcons name={icon} size={19} color={colors.accent} />
+      </View>
+      <Text style={ui.heading}>{children}</Text>
+    </View>
+  );
+}
 
 export default function SettingsScreen() {
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
@@ -80,33 +93,43 @@ export default function SettingsScreen() {
       <ScrollView contentContainerStyle={ui.content} keyboardShouldPersistTaps="handled">
         <Text style={ui.title}>设置</Text>
         <View style={ui.card}>
-          <Text style={ui.heading}>FitLog</Text>
-          <Text style={ui.accent}>v{appVersion}</Text>
-          <Text style={ui.muted}>GitHub 仓库</Text>
+          <SectionHeading icon="timer-cog-outline">训练体验</SectionHeading>
+          <View style={ui.row}>
+            <Text style={[ui.text, ui.fill]}>训练时保持屏幕常亮</Text>
+            <Switch accessibilityLabel="训练时保持屏幕常亮" disabled={loading || busy} value={settings.keepAwake}
+              trackColor={{ true: colors.accent, false: colors.highlight }}
+              onValueChange={(keepAwake) => setSettings({ ...settings, keepAwake })} />
+          </View>
+          {Platform.OS === 'android' && <>
+            <Text style={ui.muted}>若锁屏时的休息提醒延迟，可在 Android 电池设置里将 FitLog 设为不受限制。</Text>
+            <Action icon="battery-charging-outline" disabled={busy} onPress={() => void run(openBatterySettings)}>电池优化设置</Action>
+          </>}
+        </View>
+        <View style={ui.card}>
+          <SectionHeading icon="folder-outline">数据与计划</SectionHeading>
+          <Action icon="clipboard-text-outline" onPress={() => router.navigate({
+            pathname: '/(tabs)', params: { manage: String(Date.now()) },
+          })}>管理、导入和分享计划</Action>
+        </View>
+        <View style={ui.card}>
+          <View style={[ui.row, { justifyContent: 'space-between' }]}>
+            <SectionHeading icon="update">版本与更新</SectionHeading>
+            <Badge tone="info">v{appVersion}</Badge>
+          </View>
+          <Text style={ui.label}>GitHub 仓库</Text>
           <TextInput value={settings.githubRepo} onChangeText={(githubRepo) => setSettings({ ...settings, githubRepo })}
             autoCapitalize="none" autoCorrect={false} editable={!loading && !busy}
             placeholder="用户名/仓库名" placeholderTextColor={colors.muted} style={ui.input} />
-          <Text style={ui.muted}>APK 镜像代理前缀</Text>
+          <Text style={ui.label}>APK 镜像代理前缀</Text>
           <TextInput value={settings.mirrorPrefix} onChangeText={(mirrorPrefix) => setSettings({ ...settings, mirrorPrefix })}
             keyboardType="url" autoCapitalize="none" autoCorrect={false} editable={!loading && !busy}
             placeholder="留空使用 GitHub" placeholderTextColor={colors.muted} style={ui.input} />
-          <Action disabled={busy || loading} onPress={() => void run(checkUpdate, 'update')}>
+          <Action icon="refresh" disabled={busy || loading} onPress={() => void run(checkUpdate, 'update')}>
             {operation === 'update' ? '正在检查更新…' : '检查更新'}
           </Action>
           {operation === 'update' && <ActivityIndicator accessibilityLabel="正在检查更新" color={colors.accent} />}
           {!!error && <Text accessibilityLiveRegion="polite" style={ui.warning}>{error}</Text>}
           {!!status && <Text accessibilityLiveRegion="polite" style={ui.accent}>{status}</Text>}
-        </View>
-        <View style={ui.card}>
-          <Text style={ui.heading}>训练提醒</Text>
-          <View style={ui.row}>
-            <Text style={[ui.text, ui.fill]}>训练时保持屏幕常亮</Text>
-            <Switch accessibilityLabel="训练时保持屏幕常亮" disabled={loading || busy} value={settings.keepAwake}
-              trackColor={{ true: colors.accent, false: colors.border }}
-              onValueChange={(keepAwake) => setSettings({ ...settings, keepAwake })} />
-          </View>
-          <Text style={ui.muted}>若锁屏时的休息提醒延迟，可在 Android 电池设置里将 FitLog 设为不受限制。</Text>
-          {Platform.OS === 'android' && <Action disabled={busy} onPress={() => void run(openBatterySettings)}>打开电池优化设置</Action>}
         </View>
         {loading && <ActivityIndicator color={colors.accent} />}
         <Action primary disabled={busy || loading} onPress={() => void run(save)}>保存设置</Action>

@@ -1,10 +1,12 @@
 import { useCallback, useRef, useState } from 'react';
-import { useFocusEffect } from 'expo-router';
+import MaterialCommunityIcons from '@expo/vector-icons/MaterialCommunityIcons';
+import { router, useFocusEffect } from 'expo-router';
 import { ActivityIndicator, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { Action, colors, errorMessage, ui } from '../_layout';
+import { Action, Badge, colors, confirmDelete, errorMessage, ui } from '../../src/theme/theme';
 import {
-  correctHistoricalRest, getWorkoutSession, listWorkoutHistory, type SessionSummary, type WorkoutSession,
+  correctHistoricalRest, deleteWorkoutSession, getWorkoutSession, listWorkoutHistory,
+  summarizeHistory, type SessionSummary, type WorkoutSession,
 } from '../../src/db/database';
 import { shareWorkoutLog } from '../../src/services/logExport';
 import type { PlanSetTemplate } from '../../src/types/workout';
@@ -36,8 +38,10 @@ export default function HistoryScreen() {
   const [loading, setLoading] = useState(true);
   const [sharing, setSharing] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [deleting, setDeleting] = useState(false);
   const [edit, setEdit] = useState<{ exerciseKey: string; setKey: string; text: string } | null>(null);
   const selected = useRef('');
+  const deleteLock = useRef(false);
 
   useFocusEffect(useCallback(() => {
     setLoading(true);
@@ -102,22 +106,87 @@ export default function HistoryScreen() {
     }
   }
 
+  function discard(item: SessionSummary) {
+    confirmDelete('删除训练记录', `「${item.title}」及其组次、休息和有氧记录将永久删除。`, () => {
+      if (deleteLock.current) return;
+      deleteLock.current = true;
+      setDeleting(true);
+      setError('');
+      void deleteWorkoutSession(item.session_id).then(() => {
+        setHistory((items) => items.filter(({ session_id }) => session_id !== item.session_id));
+        if (selected.current === item.session_id) {
+          selected.current = '';
+          setExpanded('');
+          setSession(null);
+          setEdit(null);
+        }
+      }, (reason) => setError(errorMessage(reason))).finally(() => {
+        deleteLock.current = false;
+        setDeleting(false);
+      });
+    });
+  }
+
+  const stats = summarizeHistory(history);
+
   return (
     <SafeAreaView style={ui.screen} edges={['top', 'left', 'right']}>
       <ScrollView contentContainerStyle={ui.content} keyboardShouldPersistTaps="handled">
         <Text style={ui.title}>训练历史</Text>
+        <View style={[ui.card, styles.overview]}>
+          <View style={ui.row}>
+            <MaterialCommunityIcons name="chart-timeline-variant" size={22} color={colors.accent} />
+            <Text style={ui.subtitle}>训练概览</Text>
+          </View>
+          <View style={styles.metrics}>
+            {[
+              { value: stats.total, label: '累计训练' },
+              { value: stats.recent, label: '近 7 天' },
+              { value: stats.workingSets, label: '完成工作组' },
+            ].map(({ value, label }) => (
+              <View key={label} style={styles.metric}>
+                <Text style={styles.metricNumber}>{loading ? '—' : value}</Text>
+                <Text style={ui.label}>{label}</Text>
+              </View>
+            ))}
+          </View>
+        </View>
         {!!error && <Text style={ui.warning} accessibilityLiveRegion="polite">{error}</Text>}
         {loading && <ActivityIndicator color={colors.accent} />}
-        {!loading && history.length === 0 && <Text style={ui.muted}>已结束的训练会显示在这里。</Text>}
+        {!loading && history.length === 0 && <View style={[ui.card, styles.empty]}>
+          <View style={styles.emptyIcon}><MaterialCommunityIcons name="calendar-blank-outline" size={26} color={colors.info} /></View>
+          <Text style={ui.heading}>还没有训练记录</Text>
+          <Text style={ui.muted}>完成一次训练后，即可在这里查看组次、休息和训练量。</Text>
+          <Action icon="arrow-right" onPress={() => router.navigate('/(tabs)')}>前往今日训练</Action>
+        </View>}
         {history.map((item) => {
           const active = expanded === item.session_id;
+          const [year, month, day] = item.date.split('-');
+          const minutes = Math.max(0, Math.round((Date.parse(item.ended_at ?? item.started_at) - Date.parse(item.started_at)) / 60000));
           return (
             <View key={item.session_id} style={ui.card}>
-              <Text style={ui.heading}>{item.title}</Text>
-              <Text style={ui.muted}>{item.date} · 第 {item.round} 轮 · {item.day_type}</Text>
+              <View style={ui.row}>
+                <View style={styles.calendar}>
+                  <Text style={ui.label}>{Number(month)} 月</Text>
+                  <Text style={ui.heading}>{day}</Text>
+                </View>
+                <View style={ui.fill}>
+                  <Text style={ui.heading}>{item.title}</Text>
+                  <Text style={ui.muted}>{year} 年 · 第 {item.round} 轮 · {item.day_type}</Text>
+                </View>
+              </View>
               <View style={ui.wrap}>
-                <Action disabled={saving} onPress={() => void toggle(item.session_id)}>{active ? '收起详情' : '查看详情'}</Action>
-                <Action disabled={sharing || saving} onPress={() => void share(item.session_id)}>重新导出 JSON</Action>
+                <Badge icon="clock-outline">{minutes} 分钟</Badge>
+                <Badge icon="check-circle-outline">{item.completedSets}/{item.totalSets} 组</Badge>
+                <Badge tone="info" icon="weight">{Math.round(item.volumeKg * 10) / 10} kg 容量</Badge>
+              </View>
+              <View style={ui.wrap}>
+                <Action icon={active ? 'chevron-up' : 'chevron-down'} disabled={saving || deleting}
+                  onPress={() => void toggle(item.session_id)}>{active ? '收起详情' : '查看详情'}</Action>
+                <Action icon="share-variant-outline" disabled={sharing || saving || deleting}
+                  onPress={() => void share(item.session_id)}>导出 JSON</Action>
+                {(!active || !session) && <Action danger icon="trash-can-outline" disabled={sharing || saving || deleting}
+                  onPress={() => discard(item)}>删除记录</Action>}
               </View>
               {active && !session && !error && <ActivityIndicator color={colors.accent} />}
               {active && session?.session_id === item.session_id && (
@@ -166,6 +235,7 @@ export default function HistoryScreen() {
                       {cardio.note ? ` · ${cardio.note}` : ''}
                     </Text>
                   ))}
+                  <Action danger icon="trash-can-outline" disabled={sharing || saving || deleting} onPress={() => discard(item)}>删除记录</Action>
                 </>
               )}
             </View>
@@ -177,6 +247,13 @@ export default function HistoryScreen() {
 }
 
 const styles = StyleSheet.create({
+  overview: { backgroundColor: '#10201C', borderColor: colors.accentBorder },
+  metrics: { flexDirection: 'row', gap: 8 },
+  metric: { flex: 1, minWidth: 0, borderRadius: 13, padding: 9, backgroundColor: colors.accentWash },
+  metricNumber: { color: colors.text, fontSize: 25, fontWeight: '800', fontVariant: ['tabular-nums'] },
+  calendar: { minWidth: 57, minHeight: 61, borderRadius: 12, alignItems: 'center', justifyContent: 'center', backgroundColor: colors.infoWash },
+  empty: { alignItems: 'center', paddingVertical: 24 },
+  emptyIcon: { padding: 12, borderRadius: 14, backgroundColor: colors.infoWash },
   section: { gap: 6, marginTop: 6 },
   set: { gap: 3, padding: 10, borderRadius: 10, backgroundColor: colors.bg },
 });
