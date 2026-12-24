@@ -1,990 +1,392 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import {
-  Alert,
-  FlatList,
-  Image,
-  KeyboardAvoidingView,
-  Modal,
-  Platform,
-  Pressable,
-  SafeAreaView,
-  ScrollView,
-  StyleSheet,
-  Text,
-  TextInput,
-  View,
-} from 'react-native';
+import { useCallback, useImperativeHandle, useMemo, useRef, useState, type MutableRefObject } from 'react';
+import MaterialCommunityIcons from '@expo/vector-icons/MaterialCommunityIcons';
+import * as FileSystem from 'expo-file-system';
 import * as ImagePicker from 'expo-image-picker';
+import { useFocusEffect } from 'expo-router';
+import { ActivityIndicator, Alert, FlatList, Image, KeyboardAvoidingView, Modal, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View, useWindowDimensions } from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
 import { ExerciseIllustration } from './ExerciseIllustration';
-import {
-  EQUIPMENT_TYPES,
-  MUSCLE_GROUPS,
-  createCustomExerciseDraft,
-  searchExercises,
-} from '../data/exerciseLibrary';
-import type {
-  EquipmentType,
-  ExerciseDefinition,
-  LoadBasis,
-  MuscleGroup,
-} from '../types/exercise';
+import { createCustomExerciseDraft, searchExercises } from '../data/exerciseLibrary';
+import { deleteCustomExercise, listCustomExercises, saveCustomExercise } from '../db/database';
+import { Action, Badge, colors, confirmDelete, errorMessage, tap, ui } from '../theme/theme';
+import type { EquipmentType, ExerciseDefinition, MuscleGroup } from '../types/exercise';
+import { EQUIPMENT_TYPES, LOAD_BASES, MUSCLE_GROUPS } from '../types/workout';
 
-const LOAD_BASIS_OPTIONS: LoadBasis[] = [
-  '杠铃总重',
-  '单只哑铃',
-  '器械读数',
-  '外加负重',
-  '自重',
-  '助力',
-];
+const backupDirectory = FileSystem.documentDirectory && `${FileSystem.documentDirectory}fitlog-exercises/`;
+const backupName = (id: string) => `${encodeURIComponent(id)}.json`;
 
-export interface ExercisePickerModalProps {
-  visible: boolean;
-  onClose: () => void;
-  onSelect: (exercise: ExerciseDefinition) => void;
-  /** 新建自定义动作后交由上层持久化（DB / 文件 / 全局状态均可） */
-  onCreateCustomExercise?: (
-    exercise: ExerciseDefinition
-  ) => ExerciseDefinition | void | Promise<ExerciseDefinition | void>;
-  customExercises?: ExerciseDefinition[];
-  title?: string;
-  initialMuscleGroup?: MuscleGroup | '全部';
-  initialEquipment?: EquipmentType | '全部';
+if (backupDirectory) {
+  const directory = backupDirectory;
+  globalThis.__FITLOG_EXERCISE_STORE__ ??= {
+    save: async (exercise) => {
+      await FileSystem.makeDirectoryAsync(directory, { intermediates: true });
+      const uri = directory + backupName(exercise.id);
+      const temporary = uri + '.tmp';
+      try {
+        await FileSystem.writeAsStringAsync(temporary, JSON.stringify(exercise));
+        await FileSystem.moveAsync({ from: temporary, to: uri });
+      } finally {
+        await FileSystem.deleteAsync(temporary, { idempotent: true });
+      }
+    },
+    remove: async (id) => FileSystem.deleteAsync(directory + backupName(id), { idempotent: true }),
+  };
 }
 
-function FilterPill({
-  label,
-  active,
-  onPress,
-}: {
-  label: string;
-  active: boolean;
-  onPress: () => void;
+async function readCustomExercises() {
+  try {
+    return await listCustomExercises<ExerciseDefinition>();
+  } catch (error) {
+    if (!backupDirectory || !(await FileSystem.getInfoAsync(backupDirectory)).exists) throw error;
+    const files = await FileSystem.readDirectoryAsync(backupDirectory);
+    return Promise.all(files.filter((file) => file.endsWith('.json')).map(async (file) =>
+      JSON.parse(await FileSystem.readAsStringAsync(backupDirectory + file)) as ExerciseDefinition));
+  }
+}
+
+const listeners = new Set<() => void>();
+
+export function useExerciseCatalog() {
+  const [items, setItems] = useState<ExerciseDefinition[]>([]);
+  const [error, setError] = useState('');
+  useFocusEffect(useCallback(() => {
+    let live = true;
+    const refresh = () => {
+      void readCustomExercises().then(
+        (list) => { if (live) { setItems(list); setError(''); } },
+        (reason) => { if (live) setError(errorMessage(reason)); },
+      );
+    };
+    listeners.add(refresh);
+    refresh();
+    return () => { live = false; listeners.delete(refresh); };
+  }, []));
+  return { items, error };
+}
+
+async function cleanPhoto(uri: string | null | undefined, id: string) {
+  const prefix = FileSystem.documentDirectory && `${FileSystem.documentDirectory}exercise-${encodeURIComponent(id)}`;
+  if (uri && prefix && (uri.startsWith(prefix + '.') || uri.startsWith(prefix + '-'))) {
+    await FileSystem.deleteAsync(uri, { idempotent: true });
+  }
+}
+
+async function saveExercise(draft: ExerciseDefinition, previous: ExerciseDefinition | null) {
+  let photo = draft.custom_photo_uri;
+  let copied: string | undefined;
+  try {
+    if (photo && photo !== previous?.custom_photo_uri) {
+      if (!FileSystem.documentDirectory) throw new Error('本机照片存储不可用');
+      const extension = photo.match(/\.[a-z0-9]+$/i)?.[0] ?? '.jpg';
+      copied = `${FileSystem.documentDirectory}exercise-${encodeURIComponent(draft.id)}-${Date.now()}${extension}`;
+      await FileSystem.copyAsync({ from: photo, to: copied });
+      photo = copied;
+    }
+    const saved = { ...draft, custom_photo_uri: photo ?? null };
+    await saveCustomExercise(saved);
+    listeners.forEach((refresh) => refresh());
+    if (photo !== previous?.custom_photo_uri) {
+      await cleanPhoto(previous?.custom_photo_uri, draft.id).catch(() => {});
+    }
+    return saved;
+  } catch (reason) {
+    await cleanPhoto(copied, draft.id).catch(() => {});
+    throw reason;
+  }
+}
+
+async function removeExercise(exercise: ExerciseDefinition) {
+  await deleteCustomExercise(exercise.id);
+  listeners.forEach((refresh) => refresh());
+  await cleanPhoto(exercise.custom_photo_uri, exercise.id);
+}
+
+function FilterRow<T extends string>({ allLabel, options, value, change }: {
+  allLabel: string; options: readonly T[]; value: T | '全部'; change: (value: T | '全部') => void;
 }) {
   return (
-    <Pressable
-      onPress={onPress}
-      style={[styles.pill, active && styles.pillActive]}
-      accessibilityRole="button"
-      accessibilityState={{ selected: active }}
-    >
-      <Text style={[styles.pillText, active && styles.pillTextActive]}>
-        {label}
-      </Text>
-    </Pressable>
+    <ScrollView horizontal showsHorizontalScrollIndicator={false} keyboardShouldPersistTaps="handled"
+      contentContainerStyle={styles.filters}>
+      <Action pill selected={value === '全部'} onPress={() => change('全部')}>{allLabel}</Action>
+      {options.map((item) => <Action key={item} pill selected={value === item} onPress={() => change(item)}>{item}</Action>)}
+    </ScrollView>
   );
 }
 
-export function ExercisePickerModal({
-  visible,
-  onClose,
-  onSelect,
-  onCreateCustomExercise,
-  customExercises = [],
-  title = '选择动作',
-  initialMuscleGroup = '全部',
-  initialEquipment = '全部',
-}: ExercisePickerModalProps) {
-  const [query, setQuery] = useState('');
-  const [muscleGroup, setMuscleGroup] = useState<MuscleGroup | '全部'>(
-    initialMuscleGroup
-  );
-  const [equipment, setEquipment] = useState<EquipmentType | '全部'>(
-    initialEquipment
-  );
-  const [expandedId, setExpandedId] = useState<string | null>(null);
-  const [creating, setCreating] = useState(false);
-  const [localCustom, setLocalCustom] = useState<ExerciseDefinition[]>([]);
-
-  // 新建自定义动作表单状态
-  const [formName, setFormName] = useState('');
-  const [formMuscle, setFormMuscle] = useState<MuscleGroup>('胸');
-  const [formEquipment, setFormEquipment] = useState<EquipmentType>('杠铃');
-  const [formLoadBasis, setFormLoadBasis] =
-    useState<LoadBasis>('杠铃总重');
-  const [formCues, setFormCues] = useState('');
-  const [formPhotoUri, setFormPhotoUri] = useState<string | null>(null);
-  const [saving, setSaving] = useState(false);
-
-  useEffect(() => {
-    if (visible) {
-      setQuery('');
-      setMuscleGroup(initialMuscleGroup);
-      setEquipment(initialEquipment);
-      setExpandedId(null);
-    }
-  }, [visible, initialMuscleGroup, initialEquipment]);
-
-  const resetForm = useCallback(() => {
-    setFormName('');
-    setFormMuscle('胸');
-    setFormEquipment('杠铃');
-    setFormLoadBasis('杠铃总重');
-    setFormCues('');
-    setFormPhotoUri(null);
-    setSaving(false);
-  }, []);
-
-  const mergedCustom = useMemo(() => {
-    const map = new Map<string, ExerciseDefinition>();
-    for (const item of localCustom) {
-      if (item && item.id) {
-        map.set(item.id, item);
-      }
-    }
-    for (const item of customExercises) {
-      if (item && item.id) {
-        map.set(item.id, item);
-      }
-    }
-    return Array.from(map.values());
-  }, [customExercises, localCustom]);
-
-  const filtered = useMemo(
-    () =>
-      searchExercises(
-        { query, muscleGroup, equipment },
-        mergedCustom
-      ),
-    [query, muscleGroup, equipment, mergedCustom]
-  );
-
-  const handleSelect = useCallback(
-    (exercise: ExerciseDefinition) => {
-      onSelect(exercise);
-      onClose();
-    },
-    [onSelect, onClose]
-  );
-
-  const handleFormEquipment = (next: EquipmentType) => {
-    setFormEquipment(next);
-    // 根据器械自动给出推荐负重口径，用户仍可手动覆盖
-    if (next === '杠铃' || next === '史密斯机') {
-      setFormLoadBasis('杠铃总重');
-    } else if (next === '哑铃' || next === '壶铃') {
-      setFormLoadBasis('单只哑铃');
-    } else if (next === '自重' || next === '单杠/双杠') {
-      setFormLoadBasis('自重');
-    } else {
-      setFormLoadBasis('器械读数');
-    }
-  };
-
-  const pickPhoto = async (mode: 'library' | 'camera') => {
-    try {
-      if (mode === 'camera') {
-        const permission =
-          await ImagePicker.requestCameraPermissionsAsync();
-        if (!permission.granted) {
-          Alert.alert('需要相机权限', '请允许 FitLog 使用相机拍摄动作照片。');
-          return;
-        }
-      } else {
-        const permission =
-          await ImagePicker.requestMediaLibraryPermissionsAsync();
-        if (!permission.granted) {
-          Alert.alert('需要相册权限', '请允许 FitLog 读取相册以选择动作照片。');
-          return;
-        }
-      }
-      const options: ImagePicker.ImagePickerOptions = {
-        mediaTypes: ['images'],
-        allowsEditing: true,
-        aspect: [4, 3],
-        quality: 0.75,
-      };
-      const result =
-        mode === 'camera'
-          ? await ImagePicker.launchCameraAsync(options)
-          : await ImagePicker.launchImageLibraryAsync(options);
-      if (!result.canceled) {
-        const uri = result.assets?.[0]?.uri;
-        if (uri) {
-          setFormPhotoUri(uri);
-        }
-      }
-    } catch {
-      Alert.alert('无法选择照片', '请检查相册或相机权限后重试。');
-    }
-  };
-
-  const handleSaveCustom = async () => {
-    const name = formName.trim();
-    if (!name) {
-      Alert.alert('请填写动作名称', '动作名称不能为空。');
-      return;
-    }
-    const cues = formCues
-      .split(/\n|；|;/)
-      .map((item) => item.trim())
-      .filter(Boolean);
-
-    let draft: ExerciseDefinition;
-    try {
-      draft = createCustomExerciseDraft({
-        name,
-        muscle_group: formMuscle,
-        equipment: formEquipment,
-        default_load_basis: formLoadBasis,
-        cues,
-        custom_photo_uri: formPhotoUri,
-      });
-    } catch (error) {
-      Alert.alert(
-        '无法创建动作',
-        error instanceof Error ? error.message : '请检查填写内容。'
-      );
-      return;
-    }
-
-    setSaving(true);
-    try {
-      const saved = await onCreateCustomExercise?.(draft) ?? draft;
-      setLocalCustom((prev) => [...prev, saved]);
-      resetForm();
-      setCreating(false);
-      setQuery('');
-      setMuscleGroup('全部');
-      setEquipment('全部');
-      handleSelect(saved);
-    } catch {
-      setSaving(false);
-      Alert.alert('保存失败', '自定义动作未能保存，请稍后重试。');
-    }
-  };
-
-  const renderExercise = ({ item }: { item: ExerciseDefinition }) => {
-    const expanded = expandedId === item.id;
-    return (
-      <View style={styles.card}>
-        <View style={styles.cardRow}>
-          <Pressable
-            onPress={() => handleSelect(item)}
-            style={styles.cardMain}
-            accessibilityRole="button"
-            accessibilityLabel={`选择动作 ${item.name}`}
-          >
-            <ExerciseIllustration
-              exercise={item}
-              width={78}
-              height={70}
-              autoPlay={false}
-              showToggle={false}
-              showMuscleBadge={false}
-              style={styles.thumb}
-            />
-            <View style={styles.cardInfo}>
-              <View style={styles.cardTitleRow}>
-                <Text style={styles.cardTitle} numberOfLines={1}>
-                  {item.name}
-                </Text>
-                {item.is_custom ? (
-                  <View style={styles.customTag}>
-                    <Text style={styles.customTagText}>自定义</Text>
-                  </View>
-                ) : null}
-              </View>
-              <Text style={styles.cardSubtitle} numberOfLines={1}>
-                {item.english_name}
-              </Text>
-              <View style={styles.tagRow}>
-                <Text style={styles.muscleTag}>{item.muscle_group}</Text>
-                <Text style={styles.equipTag}>{item.equipment}</Text>
-                <Text style={styles.restTag}>
-                  休息 {item.default_rest_sec}s
-                </Text>
-              </View>
-            </View>
-          </Pressable>
-          <Pressable
-            onPress={() =>
-              setExpandedId((prev) => (prev === item.id ? null : item.id))
-            }
-            style={styles.detailToggle}
-            accessibilityRole="button"
-            accessibilityLabel={`查看 ${item.name} 详情`}
-          >
-            <Text style={styles.detailToggleText}>
-              {expanded ? '收起' : '详情'}
-            </Text>
-          </Pressable>
+export function ExerciseDetails({ exercise }: { exercise: ExerciseDefinition }) {
+  const { width } = useWindowDimensions();
+  return (
+    <>
+      <Text style={ui.title}>{exercise.name}</Text>
+      {exercise.english_name !== exercise.name && <Text style={ui.muted}>{exercise.english_name}</Text>}
+      <ExerciseIllustration exercise={exercise} width={Math.min(width - 40, 450)} height={196}
+        showMuscleBadge={false} style={styles.detailImage} />
+      <View style={ui.card}>
+        <View style={ui.wrap}>
+          <Badge tone="accent">{exercise.muscle_group} · 主肌群</Badge>
+          {exercise.secondary_muscles.map((group) => <Badge key={group}>{group} · 协同</Badge>)}
         </View>
-
-        {expanded ? (
-          <View style={styles.expanded}>
-            <View style={styles.expandedTop}>
-              <ExerciseIllustration
-                exercise={item}
-                width={136}
-                height={112}
-                autoPlay
-                style={styles.expandedImage}
-              />
-              <View style={styles.expandedMeta}>
-                <Text style={styles.metaLine}>
-                  主肌群：{item.muscle_group}
-                </Text>
-                <Text style={styles.metaLine}>
-                  协同：
-                  {item.secondary_muscles.length > 0
-                    ? item.secondary_muscles.join(' / ')
-                    : '无'}
-                </Text>
-                <Text style={styles.metaLine}>器械：{item.equipment}</Text>
-                <Text style={styles.metaLine}>
-                  负重口径：{item.default_load_basis}
-                </Text>
-                <Text style={styles.metaLine}>
-                  默认握距：{item.default_grip}
-                </Text>
-              </View>
-            </View>
-            <Text style={styles.cuesTitle}>动作要点</Text>
-            {item.cues.map((cue, index) => (
-              <Text key={`${item.id}-cue-${index}`} style={styles.cueItem}>
-                · {cue}
-              </Text>
-            ))}
-            <Pressable
-              onPress={() => handleSelect(item)}
-              style={styles.selectButton}
-              accessibilityRole="button"
-            >
-              <Text style={styles.selectButtonText}>
-                选择该动作加入训练日
-              </Text>
-            </Pressable>
-          </View>
-        ) : null}
+        <View style={ui.wrap}>
+          <Badge icon="dumbbell">{exercise.equipment}</Badge>
+          <Badge>{exercise.default_load_basis}</Badge>
+          <Badge icon="timer-outline">{exercise.default_rest_sec} 秒</Badge>
+        </View>
+        {exercise.default_grip !== '不适用' && <Text style={ui.muted}>默认握距 · {exercise.default_grip}</Text>}
       </View>
-    );
-  };
+      <View style={ui.card}>
+        <Text style={ui.heading}>动作要领</Text>
+        {exercise.cues.map((cue, index) => (
+          <View key={index} style={ui.row}>
+            <MaterialCommunityIcons name="circle-small" size={18} color={colors.accent} />
+            <Text style={[ui.text, ui.fill]}>{cue}</Text>
+          </View>
+        ))}
+      </View>
+    </>
+  );
+}
+
+function ExerciseEditor({ exercise, busy, onSave }: {
+  exercise: ExerciseDefinition | null; busy: boolean; onSave: (draft: ExerciseDefinition) => void;
+}) {
+  const [name, setName] = useState(exercise?.name ?? '');
+  const [muscle, setMuscle] = useState<MuscleGroup>(exercise?.muscle_group ?? '胸');
+  const [equipment, setEquipment] = useState<EquipmentType>(exercise?.equipment ?? '杠铃');
+  const [basis, setBasis] = useState(exercise?.default_load_basis ?? '杠铃总重');
+  const [cues, setCues] = useState(exercise?.cues.join('\n') ?? '');
+  const [photo, setPhoto] = useState(exercise?.custom_photo_uri ?? null);
+  const [error, setError] = useState('');
+  const photoLock = useRef(false);
+
+  async function pickPhoto(camera: boolean) {
+    if (photoLock.current) return;
+    photoLock.current = true;
+    try {
+      if (camera && !(await ImagePicker.requestCameraPermissionsAsync()).granted) {
+        throw new Error('请允许 FitLog 使用相机拍摄动作照片');
+      }
+      const pick = camera ? ImagePicker.launchCameraAsync : ImagePicker.launchImageLibraryAsync;
+      const result = await pick({ mediaTypes: ['images'], allowsEditing: true, aspect: [4, 3], quality: 0.8 });
+      if (!result.canceled) setPhoto(result.assets[0].uri);
+    } catch (reason) {
+      setError(errorMessage(reason));
+    } finally {
+      photoLock.current = false;
+    }
+  }
+
+  function submit() {
+    try {
+      onSave(createCustomExerciseDraft({
+        ...exercise, name, muscle_group: muscle, equipment, default_load_basis: basis,
+        english_name: exercise?.english_name === exercise?.name ? undefined : exercise?.english_name,
+        illustration_key: undefined,
+        default_grip: equipment === exercise?.equipment ? exercise.default_grip : undefined,
+        cues: cues.split(/[\n；;]/), custom_photo_uri: photo,
+      }));
+      setError('');
+    } catch (reason) {
+      setError(errorMessage(reason));
+    }
+  }
 
   return (
-    <Modal
-      visible={visible}
-      animationType="slide"
-      transparent={false}
-      onRequestClose={() => {
-        if (saving) return;
-        if (creating) {
-          setCreating(false);
-          resetForm();
-        } else {
-          onClose();
-        }
-      }}
-    >
-      <SafeAreaView style={styles.safeArea}>
-        <KeyboardAvoidingView
-          style={styles.flex}
-          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
-        >
-          <View style={styles.header}>
-            <Pressable
-              disabled={saving}
-              onPress={() => {
-                if (creating) {
-                  setCreating(false);
-                  resetForm();
-                } else {
-                  onClose();
-                }
-              }}
-              style={styles.headerButton}
-              accessibilityRole="button"
-              accessibilityLabel="返回或关闭"
-            >
-              <Text style={styles.headerButtonText}>
-                {creating ? '返回' : '关闭'}
-              </Text>
-            </Pressable>
-            <Text style={styles.headerTitle} numberOfLines={1}>
-              {creating ? '新建自定义动作' : title}
-            </Text>
-            <View style={styles.headerButton} />
-          </View>
+    <ScrollView contentContainerStyle={ui.content} keyboardShouldPersistTaps="handled">
+      <View style={ui.card}>
+        <Text style={ui.label}>动作名称</Text>
+        <TextInput style={ui.input} value={name} onChangeText={setName} maxLength={40}
+          accessibilityLabel="动作名称" placeholder="例如 坐姿器械夹胸" placeholderTextColor={colors.muted} />
+        <Text style={ui.label}>主肌群</Text>
+        <View style={ui.wrap}>
+          {MUSCLE_GROUPS.map((group) => <Action pill key={group} selected={muscle === group} onPress={() => setMuscle(group)}>{group}</Action>)}
+        </View>
+        <Text style={ui.label}>器械</Text>
+        <View style={ui.wrap}>
+          {EQUIPMENT_TYPES.map((item) => <Action pill key={item} selected={equipment === item} onPress={() => {
+            setEquipment(item);
+            setBasis(createCustomExerciseDraft({ name: '动作', muscle_group: muscle, equipment: item }).default_load_basis);
+          }}>{item}</Action>)}
+        </View>
+        <Text style={ui.label}>默认负重口径</Text>
+        <View style={ui.wrap}>
+          {LOAD_BASES.map((item) => <Action pill key={item} selected={basis === item} onPress={() => setBasis(item)}>{item}</Action>)}
+        </View>
+      </View>
+      <View style={ui.card}>
+        <Text style={ui.label}>动作要领（每行一条）</Text>
+        <TextInput style={[ui.input, styles.note]} value={cues} onChangeText={setCues} maxLength={300}
+          accessibilityLabel="动作要领" placeholder="例如 保持核心收紧" placeholderTextColor={colors.muted} multiline />
+        <Text style={ui.label}>动作照片（选填）</Text>
+        {photo && <View style={ui.row}>
+          <Image source={{ uri: photo }} style={styles.photo} />
+          <Action danger onPress={() => setPhoto(null)}>移除照片</Action>
+        </View>}
+        <View style={ui.wrap}>
+          <Action icon="image-outline" onPress={() => void pickPhoto(false)}>相册</Action>
+          <Action icon="camera-outline" onPress={() => void pickPhoto(true)}>拍照</Action>
+        </View>
+      </View>
+      {!!error && <Text style={ui.warning} accessibilityLiveRegion="polite">{error}</Text>}
+      <Action primary disabled={busy} onPress={submit}>{busy ? '正在保存…' : '保存动作'}</Action>
+    </ScrollView>
+  );
+}
 
-          {creating ? (
-            <ScrollView
-              style={styles.flex}
-              contentContainerStyle={styles.formContent}
-              keyboardShouldPersistTaps="handled"
-            >
-              <Text style={styles.fieldLabel}>动作名称 *</Text>
-              <TextInput
-                value={formName}
-                onChangeText={setFormName}
-                placeholder="例如：坐姿器械夹胸"
-                placeholderTextColor="#94A3B8"
-                style={styles.input}
-                maxLength={40}
-              />
+export function ExerciseLibraryView({ title = '动作库', onClose, onSelect, backRef }: {
+  title?: string; onClose?: () => void; onSelect?: (exercise: ExerciseDefinition) => void;
+  backRef?: MutableRefObject<(() => void) | null>;
+}) {
+  const { items, error } = useExerciseCatalog();
+  const [query, setQuery] = useState('');
+  const [muscle, setMuscle] = useState<MuscleGroup | '全部'>('全部');
+  const [equipment, setEquipment] = useState<EquipmentType | '全部'>('全部');
+  const [detail, setDetail] = useState<ExerciseDefinition | null>(null);
+  const [editor, setEditor] = useState<{ exercise: ExerciseDefinition | null } | null>(null);
+  const [pending, setPending] = useState(false);
+  const lock = useRef(false);
+  const filtered = useMemo(() => searchExercises({ query, muscleGroup: muscle, equipment }, items),
+    [query, muscle, equipment, items]);
 
-              <Text style={styles.fieldLabel}>主肌群 *</Text>
-              <View style={styles.wrapRow}>
-                {MUSCLE_GROUPS.map((group) => (
-                  <FilterPill
-                    key={group}
-                    label={group}
-                    active={formMuscle === group}
-                    onPress={() => setFormMuscle(group)}
-                  />
-                ))}
-              </View>
+  function back() {
+    if (lock.current) return;
+    if (editor) setEditor(null);
+    else if (detail) setDetail(null);
+    else onClose?.();
+  }
+  useImperativeHandle(backRef, () => back);
 
-              <Text style={styles.fieldLabel}>器械类型 *</Text>
-              <View style={styles.wrapRow}>
-                {EQUIPMENT_TYPES.map((type) => (
-                  <FilterPill
-                    key={type}
-                    label={type}
-                    active={formEquipment === type}
-                    onPress={() => handleFormEquipment(type)}
-                  />
-                ))}
-              </View>
+  async function mutate(action: () => Promise<void>) {
+    if (lock.current) return;
+    lock.current = true;
+    setPending(true);
+    try {
+      await action();
+    } catch (reason) {
+      Alert.alert('操作未完成', errorMessage(reason));
+    } finally {
+      lock.current = false;
+      setPending(false);
+    }
+  }
 
-              <Text style={styles.fieldLabel}>默认负重口径 *</Text>
-              <View style={styles.wrapRow}>
-                {LOAD_BASIS_OPTIONS.map((basis) => (
-                  <FilterPill
-                    key={basis}
-                    label={basis}
-                    active={formLoadBasis === basis}
-                    onPress={() => setFormLoadBasis(basis)}
-                  />
-                ))}
-              </View>
-
-              <Text style={styles.fieldLabel}>动作要点（每行一条，可选）</Text>
-              <TextInput
-                value={formCues}
-                onChangeText={setFormCues}
-                placeholder={'保持核心收紧\n动作全程控制速度'}
-                placeholderTextColor="#94A3B8"
-                style={[styles.input, styles.textArea]}
-                multiline
-                textAlignVertical="top"
-                maxLength={300}
-              />
-
-              <Text style={styles.fieldLabel}>动作照片（可选）</Text>
-              {formPhotoUri ? (
-                <View style={styles.photoPreviewRow}>
-                  <Image
-                    source={{ uri: formPhotoUri }}
-                    style={styles.photoPreview}
-                    resizeMode="cover"
-                  />
-                  <Pressable
-                    onPress={() => setFormPhotoUri(null)}
-                    style={styles.removePhotoButton}
-                    accessibilityRole="button"
-                  >
-                    <Text style={styles.removePhotoText}>移除照片</Text>
-                  </Pressable>
-                </View>
-              ) : null}
-              <View style={styles.photoButtonRow}>
-                <Pressable
-                  onPress={() => pickPhoto('library')}
-                  style={styles.secondaryButton}
-                  accessibilityRole="button"
-                >
-                  <Text style={styles.secondaryButtonText}>从相册选择</Text>
-                </Pressable>
-                <Pressable
-                  onPress={() => pickPhoto('camera')}
-                  style={styles.secondaryButton}
-                  accessibilityRole="button"
-                >
-                  <Text style={styles.secondaryButtonText}>拍照</Text>
-                </Pressable>
-              </View>
-
-              <Text style={styles.formHint}>
-                保存后将自动加入动作库，并可用于任意训练日；数据完全保存在本机。
-              </Text>
-
-              <Pressable
-                onPress={handleSaveCustom}
-                disabled={saving || !formName.trim()}
-                style={[
-                  styles.primaryButton,
-                  (saving || !formName.trim()) && styles.primaryButtonDisabled,
-                ]}
-                accessibilityRole="button"
-              >
-                <Text style={styles.primaryButtonText}>
-                  {saving ? '保存中…' : '保存并选择'}
-                </Text>
-              </Pressable>
-              <View style={styles.formBottomSpacer} />
-            </ScrollView>
-          ) : (
-            <>
-              <View style={styles.searchArea}>
-                <TextInput
-                  value={query}
-                  onChangeText={setQuery}
-                  placeholder="搜索中文名 / 英文名 / 别名"
-                  placeholderTextColor="#94A3B8"
-                  style={styles.searchInput}
-                  autoCorrect={false}
-                  autoCapitalize="none"
-                  clearButtonMode="while-editing"
-                />
-                <View style={styles.muscleRow}>
-                  <ScrollView
-                    horizontal
-                    showsHorizontalScrollIndicator={false}
-                    keyboardShouldPersistTaps="handled"
-                    contentContainerStyle={styles.pillRow}
-                  >
-                    <FilterPill
-                      label="全部肌群"
-                      active={muscleGroup === '全部'}
-                      onPress={() => setMuscleGroup('全部')}
-                    />
-                    {MUSCLE_GROUPS.map((group) => (
-                      <FilterPill
-                        key={group}
-                        label={group}
-                        active={muscleGroup === group}
-                        onPress={() => setMuscleGroup(group)}
-                      />
-                    ))}
-                  </ScrollView>
-                </View>
-                <View style={styles.equipmentRow}>
-                  <ScrollView
-                    horizontal
-                    showsHorizontalScrollIndicator={false}
-                    keyboardShouldPersistTaps="handled"
-                    contentContainerStyle={styles.pillRow}
-                  >
-                    <FilterPill
-                      label="全部器械"
-                      active={equipment === '全部'}
-                      onPress={() => setEquipment('全部')}
-                    />
-                    {EQUIPMENT_TYPES.map((type) => (
-                      <FilterPill
-                        key={type}
-                        label={type}
-                        active={equipment === type}
-                        onPress={() => setEquipment(type)}
-                      />
-                    ))}
-                  </ScrollView>
-                </View>
-                <View style={styles.toolbar}>
-                  <Text style={styles.resultCount}>
-                    共 {filtered.length} 个动作
-                  </Text>
-                  <Pressable
-                    onPress={() => {
-                      resetForm();
-                      setCreating(true);
-                    }}
-                    style={styles.createButton}
-                    accessibilityRole="button"
-                    accessibilityLabel="新建自定义动作"
-                  >
-                    <Text style={styles.createButtonText}>
-                      ＋ 新建自定义动作
-                    </Text>
-                  </Pressable>
-                </View>
-              </View>
-
-              <FlatList
-                data={filtered}
-                keyExtractor={(item) => item.id}
-                renderItem={renderExercise}
-                contentContainerStyle={styles.listContent}
-                keyboardShouldPersistTaps="handled"
-                initialNumToRender={12}
-                ListEmptyComponent={
-                  <View style={styles.emptyBox}>
-                    <Text style={styles.emptyTitle}>没有找到匹配的动作</Text>
-                    <Text style={styles.emptyHint}>
-                      可以更换关键词或筛选条件，也可以直接新建自定义动作。
-                    </Text>
-                  </View>
-                }
-              />
-            </>
+  const hasOverlay = Boolean(editor || detail);
+  const overlay = hasOverlay && (
+    <KeyboardAvoidingView style={ui.screen} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
+      <View style={ui.toolbar}>
+        <Action icon="arrow-left" label="返回" disabled={pending} onPress={back} />
+        <Text style={[ui.heading, ui.fill]}>{editor ? (editor.exercise ? '编辑动作' : '新建动作') : '动作详情'}</Text>
+        {pending && !editor && <ActivityIndicator color={colors.accent} />}
+      </View>
+      {editor ? (
+        <ExerciseEditor exercise={editor.exercise} busy={pending} onSave={(draft) => void mutate(async () => {
+          const saved = await saveExercise(draft, editor.exercise);
+          setEditor(null);
+          if (editor.exercise || !onSelect) setDetail(saved);
+          else onSelect(saved);
+        })} />
+      ) : detail && (
+        <ScrollView contentContainerStyle={ui.content} keyboardShouldPersistTaps="handled">
+          <ExerciseDetails exercise={detail} />
+          {onSelect && <Action primary icon="plus" onPress={() => onSelect(detail)}>选择该动作</Action>}
+          {detail.is_custom && (
+            <View style={ui.wrap}>
+              <Action icon="pencil-outline" disabled={pending} onPress={() => setEditor({ exercise: detail })}>编辑动作</Action>
+              <Action danger icon="trash-can-outline" disabled={pending} onPress={() => confirmDelete(
+                '删除自定义动作', `确定删除「${detail.name}」？已保存的训练计划和历史记录仍可查看。`,
+                () => void mutate(async () => { await removeExercise(detail); setDetail(null); }),
+              )}>删除动作</Action>
+            </View>
           )}
-        </KeyboardAvoidingView>
+        </ScrollView>
+      )}
+    </KeyboardAvoidingView>
+  );
+
+  return (
+    <View style={ui.screen}>
+      <View style={[ui.fill, onClose && hasOverlay && styles.hidden]}>
+        <View style={ui.toolbar}>
+          {onClose && <Action icon="arrow-left" label="返回" onPress={back} />}
+          <Text numberOfLines={1} style={[onClose ? ui.heading : ui.title, ui.fill]}>{title}</Text>
+          <Action icon="plus" primary onPress={() => setEditor({ exercise: null })}>新建动作</Action>
+        </View>
+        <View style={styles.search}>
+          <View style={[ui.row, styles.searchField]}>
+            <MaterialCommunityIcons name="magnify" size={22} color={colors.muted} />
+            <TextInput value={query} onChangeText={setQuery} placeholder="搜索动作名称或别名"
+              accessibilityLabel="搜索动作" placeholderTextColor={colors.muted} autoCorrect={false}
+              autoCapitalize="none" style={[ui.input, ui.fill, styles.searchInput]} />
+            {!!query && <Action icon="close" label="清空搜索" onPress={() => setQuery('')} />}
+          </View>
+          <FilterRow allLabel="全部肌群" options={MUSCLE_GROUPS} value={muscle} change={setMuscle} />
+          <FilterRow allLabel="全部器械" options={EQUIPMENT_TYPES} value={equipment} change={setEquipment} />
+          <Text style={ui.label}>{filtered.length} 个动作</Text>
+          {!!error && <Text style={ui.warning}>{error}</Text>}
+        </View>
+        <FlatList data={filtered} keyExtractor={(item) => item.id} keyboardShouldPersistTaps="handled"
+          contentContainerStyle={styles.list}
+          ListEmptyComponent={<View style={ui.card}><Text style={ui.subtitle}>未找到动作</Text>
+            <Text style={ui.muted}>试试其他关键词或清除筛选条件。</Text></View>}
+          renderItem={({ item }) => (
+            <View style={[ui.card, ui.row, styles.item]}>
+              <Pressable accessibilityRole="button" onPress={() => {
+                tap();
+                if (onSelect) onSelect(item);
+                else setDetail(item);
+              }} style={({ pressed }) => [ui.row, ui.fill, styles.itemMain, pressed && styles.pressed]}>
+                <ExerciseIllustration exercise={item} width={64} height={62}
+                  autoPlay={false} showToggle={false} showMuscleBadge={false} style={styles.thumb} />
+                <View style={ui.fill}>
+                  <Text style={ui.subtitle}>{item.name}</Text>
+                  {item.english_name !== item.name && <Text style={ui.muted} numberOfLines={1}>{item.english_name}</Text>}
+                  <View style={[ui.wrap, styles.tags]}>
+                    <Badge>{item.muscle_group}</Badge><Badge>{item.equipment}</Badge>
+                    {item.is_custom && <Badge tone="accent">自定义</Badge>}
+                  </View>
+                </View>
+                {!onSelect && <MaterialCommunityIcons name="chevron-right" size={20} color={colors.muted} />}
+              </Pressable>
+              {onSelect && <Action icon="information-outline" label={`查看 ${item.name} 详情`} onPress={() => setDetail(item)} />}
+            </View>
+          )} />
+      </View>
+      {onClose ? overlay : hasOverlay && (
+        <Modal visible animationType="slide" onRequestClose={back}>
+          <SafeAreaView style={ui.screen}>{overlay}</SafeAreaView>
+        </Modal>
+      )}
+    </View>
+  );
+}
+
+export function ExercisePickerModal({ visible, onClose, onSelect, title = '选择动作' }: {
+  visible: boolean; onClose: () => void; onSelect: (exercise: ExerciseDefinition) => void; title?: string;
+}) {
+  const backRef = useRef<(() => void) | null>(null);
+  if (!visible) return null;
+  return (
+    <Modal visible animationType="slide" onRequestClose={() => (backRef.current ?? onClose)()}>
+      <SafeAreaView style={ui.screen}>
+        <ExerciseLibraryView title={title} onClose={onClose} backRef={backRef}
+          onSelect={(exercise) => { onSelect(exercise); onClose(); }} />
       </SafeAreaView>
     </Modal>
   );
 }
 
 const styles = StyleSheet.create({
-  safeArea: {
-    flex: 1,
-    backgroundColor: '#F8FAFC',
-  },
-  flex: {
-    flex: 1,
-  },
-  header: {
-    height: 52,
-    paddingHorizontal: 12,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    borderBottomWidth: StyleSheet.hairlineWidth,
-    borderBottomColor: '#E2E8F0',
-    backgroundColor: '#FFFFFF',
-  },
-  headerButton: {
-    minWidth: 52,
-    paddingVertical: 8,
-  },
-  headerButtonText: {
-    fontSize: 15,
-    color: '#2563EB',
-    fontWeight: '600',
-  },
-  headerTitle: {
-    flex: 1,
-    textAlign: 'center',
-    fontSize: 17,
-    fontWeight: '700',
-    color: '#0F172A',
-  },
-  searchArea: {
-    paddingHorizontal: 14,
-    paddingTop: 10,
-    paddingBottom: 6,
-    backgroundColor: '#FFFFFF',
-    borderBottomWidth: StyleSheet.hairlineWidth,
-    borderBottomColor: '#E2E8F0',
-  },
-  searchInput: {
-    height: 42,
-    borderRadius: 12,
-    backgroundColor: '#F1F5F9',
-    paddingHorizontal: 14,
-    fontSize: 14,
-    color: '#0F172A',
-  },
-  muscleRow: {
-    marginTop: 10,
-  },
-  equipmentRow: {
-    marginTop: 6,
-  },
-  pillRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    paddingRight: 12,
-  },
-  pill: {
-    paddingHorizontal: 12,
-    paddingVertical: 6,
-    borderRadius: 999,
-    backgroundColor: '#F1F5F9',
-    borderWidth: 1,
-    borderColor: 'transparent',
-  },
-  pillActive: {
-    backgroundColor: '#EFF6FF',
-    borderColor: '#2563EB',
-  },
-  pillText: {
-    fontSize: 12,
-    color: '#475569',
-  },
-  pillTextActive: {
-    color: '#2563EB',
-    fontWeight: '700',
-  },
-  toolbar: {
-    marginTop: 10,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-  },
-  resultCount: {
-    fontSize: 12,
-    color: '#64748B',
-  },
-  createButton: {
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderRadius: 10,
-    backgroundColor: '#2563EB',
-  },
-  createButtonText: {
-    fontSize: 12,
-    color: '#FFFFFF',
-    fontWeight: '700',
-  },
-  listContent: {
-    padding: 14,
-    paddingBottom: 28,
-    gap: 10,
-  },
-  card: {
-    backgroundColor: '#FFFFFF',
-    borderRadius: 16,
-    borderWidth: 1,
-    borderColor: '#E2E8F0',
-    overflow: 'hidden',
-  },
-  cardRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingRight: 8,
-  },
-  cardMain: {
-    flex: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
-    padding: 8,
-    gap: 10,
-  },
-  thumb: {
-    borderRadius: 12,
-  },
-  cardInfo: {
-    flex: 1,
-    minWidth: 0,
-    gap: 3,
-  },
-  cardTitleRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-  },
-  cardTitle: {
-    flexShrink: 1,
-    fontSize: 15,
-    fontWeight: '700',
-    color: '#0F172A',
-  },
-  customTag: {
-    paddingHorizontal: 6,
-    paddingVertical: 1,
-    borderRadius: 6,
-    backgroundColor: '#FEF3C7',
-  },
-  customTagText: {
-    fontSize: 10,
-    color: '#B45309',
-    fontWeight: '700',
-  },
-  cardSubtitle: {
-    fontSize: 11,
-    color: '#94A3B8',
-  },
-  tagRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    flexWrap: 'wrap',
-    gap: 5,
-    marginTop: 2,
-  },
-  muscleTag: {
-    fontSize: 10,
-    color: '#2563EB',
-    backgroundColor: '#EFF6FF',
-    paddingHorizontal: 6,
-    paddingVertical: 2,
-    borderRadius: 6,
-    overflow: 'hidden',
-    fontWeight: '600',
-  },
-  equipTag: {
-    fontSize: 10,
-    color: '#475569',
-    backgroundColor: '#F1F5F9',
-    paddingHorizontal: 6,
-    paddingVertical: 2,
-    borderRadius: 6,
-    overflow: 'hidden',
-  },
-  restTag: {
-    fontSize: 10,
-    color: '#64748B',
-  },
-  detailToggle: {
-    paddingHorizontal: 8,
-    paddingVertical: 8,
-  },
-  detailToggleText: {
-    fontSize: 12,
-    color: '#2563EB',
-    fontWeight: '600',
-  },
-  expanded: {
-    borderTopWidth: StyleSheet.hairlineWidth,
-    borderTopColor: '#E2E8F0',
-    padding: 12,
-    gap: 6,
-    backgroundColor: '#FCFDFE',
-  },
-  expandedTop: {
-    flexDirection: 'row',
-    gap: 12,
-  },
-  expandedImage: {
-    borderRadius: 12,
-  },
-  expandedMeta: {
-    flex: 1,
-    justifyContent: 'center',
-    gap: 3,
-  },
-  metaLine: {
-    fontSize: 11,
-    color: '#475569',
-    lineHeight: 16,
-  },
-  cuesTitle: {
-    marginTop: 4,
-    fontSize: 12,
-    fontWeight: '700',
-    color: '#0F172A',
-  },
-  cueItem: {
-    fontSize: 12,
-    color: '#475569',
-    lineHeight: 18,
-  },
-  selectButton: {
-    marginTop: 6,
-    height: 38,
-    borderRadius: 10,
-    backgroundColor: '#2563EB',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  selectButtonText: {
-    fontSize: 13,
-    color: '#FFFFFF',
-    fontWeight: '700',
-  },
-  emptyBox: {
-    paddingVertical: 48,
-    alignItems: 'center',
-    gap: 8,
-  },
-  emptyTitle: {
-    fontSize: 15,
-    fontWeight: '600',
-    color: '#334155',
-  },
-  emptyHint: {
-    fontSize: 12,
-    color: '#94A3B8',
-    textAlign: 'center',
-    paddingHorizontal: 24,
-  },
-  formContent: {
-    padding: 16,
-    paddingBottom: 32,
-  },
-  fieldLabel: {
-    fontSize: 13,
-    fontWeight: '700',
-    color: '#334155',
-    marginTop: 14,
-    marginBottom: 8,
-  },
-  input: {
-    borderWidth: 1,
-    borderColor: '#CBD5E1',
-    borderRadius: 12,
-    backgroundColor: '#FFFFFF',
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-    fontSize: 14,
-    color: '#0F172A',
-  },
-  textArea: {
-    minHeight: 90,
-  },
-  wrapRow: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: 8,
-  },
-  photoPreviewRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 12,
-    marginBottom: 8,
-  },
-  photoPreview: {
-    width: 96,
-    height: 72,
-    borderRadius: 10,
-    backgroundColor: '#E2E8F0',
-  },
-  removePhotoButton: {
-    paddingHorizontal: 12,
-    paddingVertical: 8,
-    borderRadius: 10,
-    borderWidth: 1,
-    borderColor: '#FCA5A5',
-  },
-  removePhotoText: {
-    fontSize: 12,
-    color: '#DC2626',
-    fontWeight: '600',
-  },
-  photoButtonRow: {
-    flexDirection: 'row',
-    gap: 10,
-  },
-  secondaryButton: {
-    flex: 1,
-    height: 40,
-    borderRadius: 10,
-    borderWidth: 1,
-    borderColor: '#CBD5E1',
-    backgroundColor: '#FFFFFF',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  secondaryButtonText: {
-    fontSize: 13,
-    color: '#334155',
-    fontWeight: '600',
-  },
-  formHint: {
-    marginTop: 14,
-    fontSize: 11,
-    color: '#94A3B8',
-    lineHeight: 16,
-  },
-  primaryButton: {
-    marginTop: 16,
-    height: 46,
-    borderRadius: 12,
-    backgroundColor: '#2563EB',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  primaryButtonDisabled: {
-    backgroundColor: '#93C5FD',
-  },
-  primaryButtonText: {
-    fontSize: 15,
-    color: '#FFFFFF',
-    fontWeight: '700',
-  },
-  formBottomSpacer: {
-    height: 20,
-  },
+  search: { paddingHorizontal: 18, paddingTop: 12, paddingBottom: 9, gap: 7 },
+  searchField: { backgroundColor: colors.raised, borderWidth: 1, borderColor: colors.border, borderRadius: 14, paddingHorizontal: 11 },
+  searchInput: { borderWidth: 0, paddingHorizontal: 0 },
+  filters: { gap: 6, alignItems: 'center' },
+  list: { gap: 10, paddingHorizontal: 18, paddingBottom: 24 },
+  item: { padding: 11 },
+  itemMain: { minHeight: 66 },
+  pressed: { opacity: 0.65 },
+  tags: { gap: 4, marginTop: 5 },
+  hidden: { display: 'none' },
+  thumb: { borderRadius: 11 },
+  detailImage: { alignSelf: 'center', borderRadius: 18 },
+  note: { minHeight: 90, textAlignVertical: 'top' },
+  photo: { width: 100, height: 74, borderRadius: 11 },
 });
-
-export default ExercisePickerModal;

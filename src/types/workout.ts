@@ -1,4 +1,4 @@
-export type DayType = '推' | '拉' | '腿' | '休';
+export type DayType = typeof DAY_TYPES[number];
 export type GripType = '正常握' | '窄握' | '不适用';
 export type LiftMode = '适应' | '同重量8×8' | '倒金字塔' | '常规';
 export type SetType = '热身' | '工作组';
@@ -7,7 +7,7 @@ export type MuscleGroup = '胸' | '背' | '肩' | '腿' | '臀' | '手臂' | '�
 export type EquipmentType = '杠铃' | '哑铃' | '固定器械' | '绳索' | '单杠/双杠' | '自重' | '壶铃' | '史密斯机' | '有氧器械';
 export type CardioIntensity = '轻松' | '中等' | '较高' | '未记录';
 
-export const DAY_TYPES = ['推', '拉', '腿', '休'] as const satisfies readonly DayType[];
+export const DAY_TYPES = ['推', '拉', '腿', '休', '全身', '上肢', '下肢', '有氧'] as const;
 export const GRIP_TYPES = ['正常握', '窄握', '不适用'] as const satisfies readonly GripType[];
 export const LIFT_MODES = ['适应', '同重量8×8', '倒金字塔', '常规'] as const satisfies readonly LiftMode[];
 export const SET_TYPES = ['热身', '工作组'] as const satisfies readonly SetType[];
@@ -69,6 +69,8 @@ export interface WorkoutPlanV1 {
   plan_id: string;
   created_at: string;
   created_by?: string;
+  name?: string;
+  round?: number;
   cycle_note?: string;
   days: PlanDay[];
 }

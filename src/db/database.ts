@@ -1,5 +1,6 @@
 import type { SQLiteDatabase } from 'expo-sqlite';
 import { DEFAULT_PLAN } from '../data/defaultPlan';
+import { BUILTIN_EXERCISES } from '../data/exerciseLibrary';
 import { correctRest, type ActiveRest } from '../services/restTimer';
 import type {
   DayType, LoggedCardioV1, LoggedSetV1, PlanDay, PlanExercise, PlanSetTemplate, SetType, WorkoutPlanV1,
@@ -39,12 +40,41 @@ export interface WorkoutSession {
   session_notes: string | null;
   exercises: SessionExercise[];
   cardio: LoggedCardioV1[];
-  activeRest: (ActiveRest & { completedSetKey: string }) | null;
+  activeRest: (ActiveRest & { completedSetKey: string; originalRest?: ActiveRest }) | null;
 }
 
 export type SessionSummary = Pick<WorkoutSession,
   'session_id' | 'day_id' | 'source_plan_id' | 'title' | 'date' | 'round' | 'day_type' | 'started_at' | 'ended_at'
->;
+> & { totalSets: number; completedSets: number; workingSets: number; volumeKg: number };
+
+export function summarizeHistory(history: readonly SessionSummary[], today = new Date()) {
+  const first = new Date(today.getFullYear(), today.getMonth(), today.getDate() - 6);
+  const dateKey = (date: Date) => [date.getFullYear(), date.getMonth() + 1, date.getDate()]
+    .map((part) => String(part).padStart(2, '0')).join('-');
+  const firstDate = dateKey(first);
+  const lastDate = dateKey(today);
+  return {
+    total: history.length,
+    recent: history.filter(({ date }) => date >= firstDate && date <= lastDate).length,
+    workingSets: history.reduce((total, item) => total + item.workingSets, 0),
+  };
+}
+
+export function removeWorkoutItem(session: WorkoutSession, exerciseKey: string, setKey?: string): WorkoutSession {
+  const exercise = session.exercises.find(({ key }) => key === exerciseKey);
+  if (!exercise || (setKey !== undefined && !exercise.sets.some(({ key }) => key === setKey))) return session;
+  const removesRest = exercise.sets.some(({ key }) =>
+    key === session.activeRest?.completedSetKey && (setKey === undefined || setKey === key));
+  return {
+    ...session,
+    activeRest: removesRest ? null : session.activeRest,
+    exercises: setKey === undefined
+      ? session.exercises.filter(({ key }) => key !== exerciseKey)
+      : session.exercises.map((item) => item.key === exerciseKey
+        ? { ...item, sets: item.sets.filter(({ key }) => key !== setKey) }
+        : item),
+  };
+}
 
 export interface AppSettings {
   githubRepo: string;
@@ -207,6 +237,11 @@ function getDatabase(): Promise<SQLiteDatabase> {
           await writePlan(db, DEFAULT_PLAN, false);
           await db.runAsync('INSERT INTO app_settings VALUES (?, ?)', 'bundled-plan-installed', 'true');
         }
+        const selection = await db.getFirstAsync('SELECT 1 FROM app_settings WHERE key = ?', activePlanKey);
+        if (!selection) {
+          const initial = await readActivePlanId(db);
+          if (initial) await selectPlan(db, initial);
+        }
       });
       return db;
     } catch (error) {
@@ -253,12 +288,60 @@ async function writePlan(db: SQLiteDatabase, { days, ...plan }: WorkoutPlanV1, i
   }
 }
 
-export function savePlan(plan: WorkoutPlanV1): Promise<void> {
-  return access((db) => db.withTransactionAsync(() => writePlan(db, plan, false)));
+const activePlanKey = 'active-plan-id';
+
+async function selectPlan(db: SQLiteDatabase, planId: string) {
+  await db.runAsync('INSERT OR REPLACE INTO app_settings VALUES (?, ?)', activePlanKey, planId);
+}
+
+async function readActivePlanId(db: SQLiteDatabase): Promise<string | undefined> {
+  const row = await db.getFirstAsync<{ plan_id: string }>(`
+    SELECT plan_id FROM plans
+    ORDER BY plan_id = (SELECT value FROM app_settings WHERE key = ?) DESC,
+      is_free, created_at DESC, rowid DESC
+    LIMIT 1
+  `, activePlanKey);
+  return row?.plan_id;
+}
+
+export function setActivePlan(planId: string): Promise<void> {
+  return access(async (db) => {
+    if (!await db.getFirstAsync('SELECT 1 FROM plans WHERE plan_id = ?', planId)) {
+      throw new Error('找不到这个训练计划');
+    }
+    await selectPlan(db, planId);
+  });
+}
+
+export function savePlan(plan: WorkoutPlanV1, activate = false): Promise<void> {
+  return access((db) => db.withTransactionAsync(async () => {
+    if (!plan.days.length) throw new Error('请至少添加一个训练日');
+    await writePlan(db, plan, false);
+    if (activate) await selectPlan(db, plan.plan_id);
+  }));
+}
+
+export function createPlan(plan: WorkoutPlanV1, activate = false): Promise<void> {
+  return access((db) => db.withTransactionAsync(async () => {
+    if (!plan.days.length) throw new Error('请至少添加一个训练日');
+    if (await db.getFirstAsync('SELECT 1 FROM plans WHERE plan_id = ?', plan.plan_id)) {
+      throw new Error('该训练计划编号已存在');
+    }
+    await writePlan(db, plan, false);
+    if (activate) await selectPlan(db, plan.plan_id);
+  }));
 }
 
 export function deletePlan(planId: string): Promise<void> {
-  return access(async (db) => { await db.runAsync('DELETE FROM plans WHERE plan_id = ?', planId); });
+  return access((db) => db.withTransactionAsync(async () => {
+    const activeId = await readActivePlanId(db);
+    const fallback = await db.getFirstAsync<{ plan_id: string }>(
+      'SELECT plan_id FROM plans WHERE plan_id <> ? ORDER BY created_at DESC, rowid DESC LIMIT 1', planId,
+    );
+    if (!fallback && activeId === planId) throw new Error('请至少保留一份训练计划');
+    await db.runAsync('DELETE FROM plans WHERE plan_id = ?', planId);
+    if (activeId === planId && fallback) await selectPlan(db, fallback.plan_id);
+  }));
 }
 
 export function createBlankDay(title: string, dayType: DayType, round: number): Promise<{ planId: string; dayId: string }> {
@@ -279,9 +362,10 @@ export function createBlankDay(title: string, dayType: DayType, round: number): 
 export interface LocalPlan {
   plan: WorkoutPlanV1;
   isFree: boolean;
+  isActive: boolean;
 }
 
-async function readPlans(db: SQLiteDatabase, planId: string | null): Promise<LocalPlan[]> {
+async function readPlans(db: SQLiteDatabase, planId: string | null, activeId?: string): Promise<LocalPlan[]> {
   const rows = await db.getAllAsync<{
     plan_id: string;
     plan: string;
@@ -301,7 +385,7 @@ async function readPlans(db: SQLiteDatabase, planId: string | null): Promise<Loc
     let entry = plans.get(row.plan_id);
     if (!entry) {
       const plan: StoredPlan = JSON.parse(row.plan);
-      entry = { plan: { ...plan, days: [] }, isFree: Boolean(row.is_free) };
+      entry = { plan: { ...plan, days: [] }, isFree: Boolean(row.is_free), isActive: row.plan_id === activeId };
       plans.set(row.plan_id, entry);
     }
     if (row.day && row.day_id) {
@@ -318,7 +402,7 @@ async function readPlans(db: SQLiteDatabase, planId: string | null): Promise<Loc
 }
 
 export function listPlans(): Promise<LocalPlan[]> {
-  return access((db) => readPlans(db, null));
+  return access(async (db) => readPlans(db, null, await readActivePlanId(db)));
 }
 
 function serializeSession(session: WorkoutSession): string {
@@ -412,7 +496,9 @@ export function saveWorkoutSession(session: WorkoutSession): Promise<void> {
 }
 
 export function deleteWorkoutSession(sessionId: string): Promise<void> {
-  return access(async (db) => { await db.runAsync('DELETE FROM workout_sessions WHERE session_id = ?', sessionId); });
+  return access((db) => db.withTransactionAsync(async () => {
+    await db.runAsync('DELETE FROM workout_sessions WHERE session_id = ?', sessionId);
+  }));
 }
 
 export function correctHistoricalRest(sessionId: string, exerciseKey: string, setKey: string, actualSec: number): Promise<WorkoutSession> {
@@ -433,13 +519,25 @@ export function correctHistoricalRest(sessionId: string, exerciseKey: string, se
 
 export function listWorkoutHistory(): Promise<SessionSummary[]> {
   return access(async (db) => {
-    const rows = await db.getAllAsync<{ body: string }>(
-      'SELECT body FROM workout_sessions WHERE ended_at IS NOT NULL ORDER BY ended_at DESC, session_id',
-    );
-    return rows.map(({ body }) => {
+    const rows = await db.getAllAsync<{
+      body: string; totalSets: number; completedSets: number; workingSets: number; volumeKg: number;
+    }>(`
+      SELECT s.body,
+        COUNT(l.position) AS totalSets,
+        COUNT(CASE WHEN json_extract(l.body, '$.log.completed') = 1 THEN 1 END) AS completedSets,
+        COUNT(CASE WHEN json_extract(l.body, '$.log.completed') = 1
+          AND json_extract(l.body, '$.log.set_type') = '工作组' THEN 1 END) AS workingSets,
+        COALESCE(SUM(CASE WHEN json_extract(l.body, '$.log.completed') = 1
+          THEN json_extract(l.body, '$.log.actual_weight_kg') * json_extract(l.body, '$.log.actual_reps') END), 0) AS volumeKg
+      FROM workout_sessions s
+      LEFT JOIN set_logs l ON l.session_id = s.session_id
+      WHERE s.ended_at IS NOT NULL GROUP BY s.session_id ORDER BY s.ended_at DESC, s.session_id
+    `);
+    return rows.map(({ body, totalSets, completedSets, workingSets, volumeKg }) => {
       const { session_id, source_plan_id, day_id, title, date, round, day_type, started_at, ended_at }: StoredSession =
         JSON.parse(body);
-      return { session_id, source_plan_id, day_id, title, date, round, day_type, started_at, ended_at };
+      return { session_id, source_plan_id, day_id, title, date, round, day_type, started_at, ended_at,
+        totalSets, completedSets, workingSets, volumeKg };
     });
   });
 }
@@ -451,14 +549,29 @@ export function listCustomExercises<T extends { id: string }>(): Promise<T[]> {
   });
 }
 
+interface ExerciseStore {
+  save?: (exercise: { id: string }) => Promise<void>;
+  remove?: (id: string) => Promise<void>;
+}
+
+declare global {
+  var __FITLOG_EXERCISE_STORE__: ExerciseStore | undefined;
+}
+
 export function saveCustomExercise<T extends { id: string }>(exercise: T): Promise<void> {
-  return access(async (db) => {
+  return access((db) => db.withTransactionAsync(async () => {
+    if (BUILTIN_EXERCISES.some(({ id }) => id === exercise.id)) throw new Error('内置动作不可编辑');
     await db.runAsync('INSERT OR REPLACE INTO custom_exercises VALUES (?, ?)', exercise.id, JSON.stringify(exercise));
-  });
+    await globalThis.__FITLOG_EXERCISE_STORE__?.save?.(exercise);
+  }));
 }
 
 export function deleteCustomExercise(exerciseId: string): Promise<void> {
-  return access(async (db) => { await db.runAsync('DELETE FROM custom_exercises WHERE exercise_id = ?', exerciseId); });
+  return access((db) => db.withTransactionAsync(async () => {
+    if (BUILTIN_EXERCISES.some(({ id }) => id === exerciseId)) throw new Error('内置动作不可删除');
+    await db.runAsync('DELETE FROM custom_exercises WHERE exercise_id = ?', exerciseId);
+    await globalThis.__FITLOG_EXERCISE_STORE__?.remove?.(exerciseId);
+  }));
 }
 
 export function getAppSettings(): Promise<AppSettings> {

@@ -2,20 +2,18 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { router, useLocalSearchParams } from 'expo-router';
 import { activateKeepAwakeAsync, deactivateKeepAwake } from 'expo-keep-awake';
 import {
-  ActivityIndicator, Modal, Pressable, ScrollView, StyleSheet, Text, TextInput, View,
+  ActivityIndicator, Modal, ScrollView, StyleSheet, Text, TextInput, View,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { Action, colors, errorMessage, ui } from '../_layout';
-import { ExerciseIllustration } from '../../src/components/ExerciseIllustration';
-import { ExercisePickerModal } from '../../src/components/ExercisePickerModal';
-import { findExerciseByIdOrName } from '../../src/data/exerciseLibrary';
+import { Action, Badge, colors, confirmDelete, errorMessage, ui } from '../../src/theme/theme';
+import { ExerciseDetails, ExercisePickerModal, useExerciseCatalog } from '../../src/components/ExercisePickerModal';
+import { getAllExercises } from '../../src/data/exerciseLibrary';
 import type { ExerciseDefinition } from '../../src/types/exercise';
 import {
-  createSessionExercise, createSessionSet, getActiveWorkout, getAppSettings, groupPyramidSets,
-  saveWorkoutSession, startWorkout,
+  createSessionExercise, createSessionSet, deleteWorkoutSession, getActiveWorkout, getAppSettings, groupPyramidSets,
+  removeWorkoutItem, saveWorkoutSession, startWorkout,
   type SessionExercise, type SessionSet, type WorkoutSession,
 } from '../../src/db/database';
-import { useCustomExercises } from '../../src/hooks/useCustomExercises';
 import { cancelRestNotification, requestRestNotifications, useRestTimer } from '../../src/hooks/useRestTimer';
 import { shareWorkoutLog } from '../../src/services/logExport';
 import { correctRest, recordRest, startRest } from '../../src/services/restTimer';
@@ -103,9 +101,10 @@ function plannedText({ template }: SessionSet) {
   return `计划 ${template.target_weight_kg ?? '—'} kg × ${reps} 次`;
 }
 
-function SetRow({ set, expanded, select, patch, start, complete, editRest, rowRef }: {
+function SetRow({ set, expanded, select, patch, start, complete, editRest, remove, rowRef }: {
   set: SessionSet; expanded: boolean; select: () => void;
   patch: (patch: Partial<LoggedSetV1>) => void; start: () => void; complete: () => void; editRest: () => void;
+  remove: () => void;
   rowRef: (view: View | null) => void;
 }) {
   const { log } = set;
@@ -114,15 +113,29 @@ function SetRow({ set, expanded, select, patch, start, complete, editRest, rowRe
   const reps = log.actual_reps ?? (untouched ? log.planned_reps : null);
 
   return (
-    <View ref={rowRef} style={[styles.set, expanded && styles.expanded]}>
-      <View style={ui.row}>
-        <Pressable style={styles.setTitle} accessibilityRole="button" accessibilityState={{ expanded }}
-          onPress={select}>
-          <Text style={ui.text}>{log.set_type} {log.set_index} {log.skipped_reason ? '· 已跳过' : ''}</Text>
-          <Text style={ui.muted}>{plannedText(set)}</Text>
-          {log.completed && <Text style={ui.accent}>实做 {log.actual_weight_kg ?? '—'} kg × {log.actual_reps ?? '—'} 次</Text>}
-        </Pressable>
-        {untouched && <Action onPress={complete} label={`完成${log.set_type} ${log.set_index}`}>✓</Action>}
+    <View ref={rowRef} style={[styles.set, expanded && styles.expanded, log.completed && styles.completedSet]}>
+      <View style={styles.setLine}>
+        <View style={styles.setIndex}>
+          <Text style={ui.subtitle}>{log.set_index}</Text>
+          <Text style={log.set_type === '热身' ? styles.warmup : ui.label}>{log.set_type === '热身' ? '热身' : '工作'}</Text>
+        </View>
+        {log.skipped_reason ? <Text style={[ui.muted, ui.fill]}>已跳过</Text> : <>
+          <NumberField label={`第 ${log.set_index} 组实做重量 kg`} value={weight} max={600}
+            onValue={(actual_weight_kg) => patch({ actual_weight_kg })} />
+          <NumberField label={`第 ${log.set_index} 组实做次数`} value={reps} max={500} whole
+            onValue={(actual_reps) => patch({ actual_reps })} />
+          {untouched
+            ? <Action primary icon="check" onPress={complete} label={`完成${log.set_type} ${log.set_index}`} style={styles.setAction} />
+            : <View style={styles.doneIcon}><Text style={ui.accent}>✓</Text></View>}
+        </>}
+        <Action danger icon="trash-can-outline" label={`删除${log.set_type} ${log.set_index}`}
+          onPress={remove} style={styles.setAction} />
+      </View>
+      <View style={styles.setLine}>
+        <Text style={[ui.muted, ui.fill]}>{plannedText(set)}</Text>
+        <Action pill selected={expanded} icon={expanded ? 'chevron-up' : 'chevron-down'} onPress={select}>
+          {log.rir !== null ? `RIR ${log.rir === 4 ? '4+' : log.rir}` : 'RIR'} / {log.form_stable === null ? '稳定度' : log.form_stable ? '稳定' : '不稳'}
+        </Action>
       </View>
       {expanded && (
         <View style={styles.details}>
@@ -134,11 +147,6 @@ function SetRow({ set, expanded, select, patch, start, complete, editRest, rowRe
             </>
           ) : (
             <>
-              <View style={ui.row}>
-                <Text style={ui.muted}>实做重量 kg</Text>
-                <NumberField label="实做重量 kg" value={weight} max={600}
-                  onValue={(actual_weight_kg) => patch({ actual_weight_kg })} />
-              </View>
               <View style={ui.wrap}>
                 {[-2.5, -1.25, 1.25, 2.5].map((step) => (
                   <View style={ui.fill} key={step}>
@@ -147,13 +155,6 @@ function SetRow({ set, expanded, select, patch, start, complete, editRest, rowRe
                     })}>{step > 0 ? '+' : ''}{step}</Action>
                   </View>
                 ))}
-              </View>
-              <View style={ui.row}>
-                <Text style={ui.muted}>实做次数</Text>
-                <Action label="减少一次" onPress={() => patch({ actual_reps: Math.max(0, (reps ?? 0) - 1) })}>−</Action>
-                <NumberField label="实做次数" value={reps} max={500} whole
-                  onValue={(actual_reps) => patch({ actual_reps })} />
-                <Action label="增加一次" onPress={() => patch({ actual_reps: Math.min(500, (reps ?? 0) + 1) })}>+</Action>
               </View>
               <Text style={ui.muted}>RIR · 剩余次数</Text>
               <View style={ui.wrap}>
@@ -178,7 +179,6 @@ function SetRow({ set, expanded, select, patch, start, complete, editRest, rowRe
                 {untouched && <>
                   <Action onPress={start}>开始此组</Action>
                   <Action onPress={() => patch({ skipped_reason: '训练时跳过' })}>跳过</Action>
-                  <Action onPress={() => patch({ skipped_reason: '临时删组' })}>删组</Action>
                 </>}
                 <Action onPress={editRest}>修正休息</Action>
               </View>
@@ -204,30 +204,75 @@ function SheetView({ title, children, close }: { title: string; children: ReactN
   );
 }
 
-function RestDock({ session, disabled, onStart, onFinish }: {
-  session: WorkoutSession; disabled: boolean; onStart: (key: string) => void; onFinish: () => void;
+function RestDock({ session, onStart, onAdjust, onSkip }: {
+  session: WorkoutSession; onStart: (key: string) => void; onAdjust: (seconds: number) => void; onSkip: () => void;
 }) {
   const timer = useRestTimer(session.session_id, session.activeRest);
   const upcoming = session.activeRest ? nextSet(session) : undefined;
-  const waiting = timer.phase === 'Countdown' || timer.phase === 'Overtime';
+  if (timer.phase !== 'Countdown' && timer.phase !== 'Overtime') return null;
+  const recommendation = session.activeRest?.originalRest?.recommendedSec ?? timer.recommendedSec;
+  const progress = timer.recommendedSec ? Math.min(100, timer.elapsedSec / timer.recommendedSec * 100) : 100;
   return (
     <View style={styles.dock}>
-      {waiting && (
-        <View style={ui.row}>
-          <View style={ui.fill}>
-            <Text style={ui.muted}>推荐 {clockText(timer.recommendedSec)} · 实际 {clockText(timer.elapsedSec)}</Text>
-            <Text style={[styles.timer, timer.phase === 'Overtime' && ui.warning]}>
-              {timer.phase === 'Countdown' ? `剩余 ${clockText(timer.remainingSec)}` : `超时 +${clockText(timer.overtimeSec)}`}
-            </Text>
-          </View>
-          {upcoming && <Action primary onPress={() => onStart(upcoming.key)}>开始下一组</Action>}
+      <View style={ui.row}>
+        <Text style={[styles.timer, timer.phase === 'Overtime' && styles.timerDone]}>
+          {timer.phase === 'Countdown' ? clockText(timer.remainingSec) : `+${clockText(timer.overtimeSec)}`}
+        </Text>
+        <View style={ui.fill}>
+          <Text style={timer.phase === 'Overtime' ? ui.warning : ui.accent}>
+            {timer.phase === 'Overtime' ? '休息时间到' : '组间休息'}
+          </Text>
+          <Text style={ui.muted}>建议 {clockText(recommendation)} · 实际 {clockText(timer.elapsedSec)}</Text>
         </View>
-      )}
-      <Action primary={!waiting} disabled={disabled} onPress={onFinish}>
-        {session.ended_at ? '分享训练日志' : '结束训练'}
-      </Action>
+      </View>
+      <View style={ui.track} accessibilityRole="progressbar" accessibilityLabel="休息进度">
+        <View style={[ui.progress, { width: `${progress}%` }]} />
+      </View>
+      <View style={styles.setLine}>
+        <Action onPress={() => onAdjust(-15)}>−15s</Action>
+        <Action onPress={() => onAdjust(15)}>+15s</Action>
+        <Action onPress={onSkip}>跳过</Action>
+        {upcoming && <Action primary style={ui.fill} onPress={() => onStart(upcoming.key)}>下一组</Action>}
+      </View>
     </View>
   );
+}
+
+function WorkoutHeader({ session, finishing, onFinish }: {
+  session: WorkoutSession; finishing: boolean; onFinish: () => void;
+}) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    if (session.ended_at) return;
+    const interval = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(interval);
+  }, [session.ended_at]);
+  const ended = session.ended_at ? Date.parse(session.ended_at) : now;
+  const elapsed = Math.max(0, Math.floor((ended - Date.parse(session.started_at)) / 1000));
+  const sets = session.exercises.flatMap(({ sets }) => sets);
+  const done = sets.filter(({ log }) => log.completed).length;
+  const progress = sets.length ? (done / sets.length) * 100 : 0;
+  return (
+    <View style={styles.header}>
+      <View style={ui.row}>
+        <Action icon="arrow-left" label="返回今日训练" disabled={finishing} onPress={goBack} />
+        <View style={ui.fill}>
+          <Text style={ui.subtitle} numberOfLines={2}>{session.title}</Text>
+          <Text style={ui.muted}>{clockText(elapsed)} · {done}/{sets.length} 组</Text>
+        </View>
+        <Action primary onPress={onFinish} disabled={finishing}>{session.ended_at ? '分享日志' : '完成训练'}</Action>
+      </View>
+      <View style={ui.track} accessibilityRole="progressbar" accessibilityLabel="训练进度"
+        accessibilityValue={{ min: 0, max: 100, now: Math.round(progress) }}>
+        <View style={[ui.progress, { width: `${progress}%` }]} />
+      </View>
+    </View>
+  );
+}
+
+function goBack() {
+  if (router.canGoBack()) router.back();
+  else router.replace('/(tabs)');
 }
 
 export default function WorkoutScreen() {
@@ -242,7 +287,8 @@ export default function WorkoutScreen() {
   const [sheet, setSheet] = useState<Sheet>(null);
   const [picker, setPicker] = useState<ExercisePicker>(null);
   const [illustration, setIllustration] = useState<ExerciseDefinition | null>(null);
-  const { customExercises, customExerciseError, createCustomExercise } = useCustomExercises();
+  const [exerciseMenu, setExerciseMenu] = useState<string | null>(null);
+  const { items: customExercises, error: customExerciseError } = useExerciseCatalog();
   const [exerciseName, setExerciseName] = useState('');
   const [basis, setBasis] = useState<LoadBasis>('器械读数');
   const [notes, setNotes] = useState('');
@@ -284,6 +330,7 @@ export default function WorkoutScreen() {
   }, [keepAwake, session?.session_id, Boolean(session?.ended_at)]);
 
   function commit(next: WorkoutSession) {
+    if (finishLock.current) return;
     const previous = current.current;
     current.current = next;
     setSession(next);
@@ -313,7 +360,7 @@ export default function WorkoutScreen() {
     const { exercise, set } = found;
     const log = set.log;
     const previousRest = active.activeRest && active.activeRest.completedSetKey !== key
-      ? recordRest(active.activeRest, now)
+      ? recordRest(active.activeRest.originalRest ?? active.activeRest, now)
       : null;
     const changes: Partial<LoggedSetV1> = previousRest ? {
       rest_before_recommended_sec: previousRest.recommendedSec,
@@ -357,11 +404,12 @@ export default function WorkoutScreen() {
 
   function addSet(key: string, type: SetType) {
     updateExercise(key, (exercise) => {
-      const index = exercise.sets.reduce((max, set) => set.log.set_type === type ? Math.max(max, set.log.set_index) : max, 0) + 1;
-      if (index > 20) {
-        setError('每个动作的热身组和工作组各最多记录 20 组');
+      const sameType = exercise.sets.filter(({ log }) => log.set_type === type);
+      if (sameType.length >= 99) {
+        setError('每个动作的热身组和工作组各最多记录 99 组');
         return exercise;
       }
+      const index = sameType.reduce((max, set) => Math.max(max, set.log.set_index), 0) + 1;
       const set = createSessionSet(`${key}:${type}:${index}`, type, {
         set_index: index, target_weight_kg: null, target_reps: null,
       });
@@ -370,20 +418,71 @@ export default function WorkoutScreen() {
     });
   }
 
-  function removeExercise(key: string) {
+  function removeItem(key: string, set?: SessionSet) {
     const active = current.current;
     const item = active?.exercises.find((exercise) => exercise.key === key);
     if (!active || !item) return;
-    if (!item.sets.length) {
-      commit({ ...active, exercises: active.exercises.filter((exercise) => exercise.key !== key) });
-      return;
-    }
-    updateExercise(key, (exercise) => ({
-      ...exercise,
-      sets: exercise.sets.map((set) => set.log.completed || set.log.skipped_reason ? set
-        : { ...set, log: { ...set.log, skipped_reason: '临时移除动作' } }),
-    }));
-    setSelected(null);
+    const completed = item.sets.filter(({ log }) => log.completed).length;
+    confirmDelete(set ? '删除该组' : '删除训练动作',
+      set ? `删除「${item.name}」的${set.log.set_type}第 ${set.log.set_index} 组及其记录？`
+        : `删除「${item.name}」及其所有组次？其中 ${completed} 组已完成。`, () => {
+        const latest = current.current;
+        if (!latest) return;
+        const next = removeWorkoutItem(latest, key, set?.key);
+        if (next === latest) return;
+        commit(next);
+        setSelected((value) => value && findSet(next, value) ? value : null);
+        setExerciseMenu(null);
+      });
+  }
+
+  function adjustRest(seconds: number) {
+    const active = current.current;
+    const rest = active?.activeRest;
+    if (!active || !rest) return;
+    const now = Date.now();
+    const deadline = rest.startedAt + rest.recommendedSec * 1000;
+    const adjusted = seconds > 0
+      ? Math.max(deadline, now) + seconds * 1000
+      : Math.max(Math.min(now, deadline), deadline + seconds * 1000);
+    if (adjusted === deadline) return;
+    // A fresh identifier lets the timer replace the previously scheduled reminder.
+    const startedAt = rest.startedAt + 1;
+    commit({ ...active, activeRest: {
+      ...rest, startedAt, recommendedSec: Math.max(0, Math.round((adjusted - startedAt) / 1000)),
+      originalRest: rest.originalRest ?? { startedAt: rest.startedAt, recommendedSec: rest.recommendedSec },
+    } });
+  }
+
+  function skipRest() {
+    const active = current.current;
+    if (!active?.activeRest) return;
+    const next = nextSet(active);
+    if (next) startNext(next.key);
+    else commit({ ...active, activeRest: null });
+  }
+
+  function discardWorkout() {
+    const active = current.current;
+    if (!active || active.ended_at || finishLock.current) return;
+    confirmDelete('放弃并删除本次训练', `「${active.title}」的所有组次记录将永久删除。`,
+      () => void (async () => {
+        if (finishLock.current) return;
+        finishLock.current = true;
+        setFinishing(true);
+        try {
+          await deleteWorkoutSession(active.session_id);
+          const rest = current.current?.activeRest;
+          if (rest) await cancelRestNotification(active.session_id, rest).catch(() => {});
+          current.current = null;
+          goBack();
+        } catch (reason) {
+          setError(errorMessage(reason));
+        } finally {
+          finishLock.current = false;
+          setFinishing(false);
+        }
+      })());
   }
 
   function switchAlternative(key: string, choice: PlanExerciseAlternative | null, definition?: ExerciseDefinition) {
@@ -516,7 +615,7 @@ export default function WorkoutScreen() {
         active = finished;
       }
       if (exportLog) await shareWorkoutLog(active.session_id);
-      router.back();
+      goBack();
     } catch (reason) {
       setError(errorMessage(reason));
     } finally {
@@ -535,100 +634,83 @@ export default function WorkoutScreen() {
         {error ? <>
           <Text style={ui.warning}>{error}</Text>
           <Action onPress={() => { setError(''); setAttempt((n) => n + 1); }}>重试</Action>
+          <Action onPress={goBack}>返回</Action>
         </> : <ActivityIndicator color={colors.accent} />}
       </View>
     );
   }
 
-  const bench = session.exercises.find((item) => item.grip !== '不适用');
+  const catalog = new Map(getAllExercises(customExercises).map((definition) => [definition.id, definition]));
+  const menuItem = session.exercises.find(({ key }) => key === exerciseMenu);
+  const menuDefinition = menuItem && catalog.get(menuItem.exercise_id);
 
-  function renderSet(set: SessionSet) {
+  function renderSet(exerciseKey: string, set: SessionSet) {
     return (
       <SetRow key={set.key} set={set} expanded={selected === set.key}
         rowRef={(view) => { if (view) rows.current.set(set.key, view); else rows.current.delete(set.key); }}
         select={() => setSelected(selected === set.key ? null : set.key)}
         patch={(data) => patch(set.key, data)} start={() => startOrComplete(set.key, false)}
-        complete={() => startOrComplete(set.key, true)} editRest={() => openRest(set)} />
+        complete={() => startOrComplete(set.key, true)} editRest={() => openRest(set)} remove={() => removeItem(exerciseKey, set)} />
     );
   }
 
   return (
-    <SafeAreaView style={ui.screen} edges={['bottom', 'left', 'right']}>
+    <SafeAreaView style={ui.screen}>
+      <WorkoutHeader session={session} finishing={finishing} onFinish={() => { setError(''); setSheet('finish'); }} />
       <ScrollView ref={scroll} keyboardShouldPersistTaps="handled">
         <View ref={content} collapsable={false} style={ui.content}>
-          <Text style={ui.muted}>第 {session.round} 轮 · {session.day_type}日</Text>
-          <Text style={ui.title}>{session.title}</Text>
-          {bench && <Text style={ui.accent}>{bench.grip} / {bench.mode}</Text>}
           {session.ended_at ? (
             <Text style={ui.muted}>训练已保存，可重新分享 JSON。</Text>
           ) : (
             <>
-              {session.exercises.map((exercise) => {
-                const warmups = exercise.sets.filter((set) => set.log.set_type === '热身');
-                const working = exercise.sets.filter((set) => set.log.set_type === '工作组');
-                const alternatives = exercise.original.alternatives ?? [];
+              {session.exercises.map((exercise, index) => {
+                const warmups = exercise.sets.filter(({ log }) => log.set_type === '热身');
+                const working = exercise.sets.filter(({ log }) => log.set_type === '工作组');
                 const total = exercise.sets.length;
                 const done = exercise.sets.filter(({ log }) => log.completed).length;
-                const exerciseDef = findExerciseByIdOrName(exercise.exercise_id, customExercises)
-                  ?? findExerciseByIdOrName(exercise.name, customExercises);
+                const definition = catalog.get(exercise.exercise_id);
+                const setRow = (set: SessionSet) => renderSet(exercise.key, set);
                 return (
-                  <View key={exercise.key} style={ui.card}>
+                  <View key={exercise.key} style={[ui.card, styles.workoutCard]}>
                     <View style={ui.row}>
+                      <Badge tone="accent">{String(index + 1).padStart(2, '0')}</Badge>
                       <Text style={[ui.heading, ui.fill]}>{exercise.name}</Text>
-                      <Text style={ui.accent}>{done}/{total}</Text>
+                      <Action icon="dots-vertical" label={`${exercise.name}选项`} onPress={() => setExerciseMenu(exercise.key)} />
                     </View>
-                    <Text style={ui.muted}>{exercise.load_basis}{exercise.original.optional ? ' · 选做' : ''} · 默认休息 {exercise.recommendedRestSec} 秒</Text>
-                    {exercise.cues && <Text style={ui.muted}>{exercise.cues}</Text>}
-                    {exerciseDef && <Action onPress={() => setIllustration(exerciseDef)}>查看动作示意与要点</Action>}
-                    {exercise.grip !== '不适用' && (
-                      <>
-                        <View style={ui.wrap}>
-                          {(['正常握', '窄握'] as const).map((grip) => (
-                            <Action key={grip} selected={exercise.grip === grip}
-                              onPress={() => updateExercise(exercise.key, (item) => ({ ...item, grip }))}>{grip}</Action>
-                          ))}
-                        </View>
-                        <View style={ui.wrap}>
-                          {LIFT_MODES.map((mode) => (
-                            <Action key={mode} selected={exercise.mode === mode}
-                              onPress={() => updateExercise(exercise.key, (item) => ({ ...item, mode }))}>{mode}</Action>
-                          ))}
-                        </View>
-                      </>
-                    )}
                     <View style={ui.wrap}>
-                      <Action onPress={() => { setError(''); setPicker({ replacementKey: exercise.key }); }}>替换动作</Action>
-                      {exercise.exercise_id !== exercise.original.exercise_id && (
-                        <Action onPress={() => switchAlternative(exercise.key, null)}>换回原动作</Action>
-                      )}
-                      {alternatives.filter((choice) => choice.exercise_id !== exercise.exercise_id).map((choice) => (
-                        <Action key={choice.exercise_id} onPress={() => switchAlternative(exercise.key, choice)}>换 {choice.name}</Action>
-                      ))}
+                      {definition && <Badge>{definition.muscle_group}</Badge>}
+                      <Badge>{exercise.load_basis}</Badge>
+                      {exercise.grip !== '不适用' && <Badge>{exercise.grip}</Badge>}
+                      {exercise.original.optional && <Badge>选做</Badge>}
+                      <Badge tone="info" icon="timer-outline">{exercise.recommendedRestSec}s</Badge>
+                      <Badge tone="accent">{done}/{total} 组</Badge>
                     </View>
-                    {warmups.length > 0 && <Text style={ui.accent}>热身组</Text>}
-                    {warmups.map(renderSet)}
-                    {working.length > 0 && <Text style={ui.accent}>工作组</Text>}
+                    {total > 0 && <View style={styles.columnLabels}>
+                      <Text style={[ui.label, styles.columnIndex]}>组</Text>
+                      <Text style={[ui.label, styles.columnField]}>重量 kg</Text>
+                      <Text style={[ui.label, styles.columnField]}>次数</Text>
+                      <View style={styles.columnActions} />
+                    </View>}
+                    {warmups.map(setRow)}
                     {exercise.mode === '倒金字塔'
                       ? groupPyramidSets(working).map((pair, index) => (
                         <View key={pair[0].key} style={styles.pair}>
                           <Text style={ui.muted}>第 {index + 1} 对</Text>
-                          {pair.map(renderSet)}
+                          {pair.map(setRow)}
                         </View>
                       ))
-                      : working.map(renderSet)}
+                      : working.map(setRow)}
                     <View style={ui.wrap}>
-                      <Action onPress={() => addSet(exercise.key, '热身')}>＋ 热身组</Action>
-                      <Action onPress={() => addSet(exercise.key, '工作组')}>＋ 工作组</Action>
-                      {(total === 0 || exercise.sets.some(({ log }) => !log.completed && !log.skipped_reason)) && (
-                        <Action onPress={() => removeExercise(exercise.key)}>{done ? '跳过剩余组' : '移除此动作'}</Action>
-                      )}
+                      <Action icon="plus" onPress={() => addSet(exercise.key, '工作组')}>加一组</Action>
+                      <Action icon="plus" onPress={() => addSet(exercise.key, '热身')}>热身组</Action>
                     </View>
                   </View>
                 );
               })}
+              <Action icon="plus" style={styles.addExercise} onPress={() => { setError(''); setPicker({}); }}>添加动作</Action>
               <View style={ui.wrap}>
-                <Action onPress={() => { setError(''); setPicker({}); }}>＋ 添加动作</Action>
                 <Action onPress={() => { setError(''); setSheet('exercise'); }}>手动录入动作</Action>
+                <Action danger icon="trash-can-outline" disabled={finishing} onPress={discardWorkout}>放弃并删除本次训练</Action>
               </View>
               {!!customExerciseError && <Text accessibilityLiveRegion="polite" style={ui.warning}>{customExerciseError}</Text>}
             </>
@@ -638,22 +720,44 @@ export default function WorkoutScreen() {
         </View>
       </ScrollView>
 
-      <RestDock session={session} disabled={finishing} onStart={startNext}
-        onFinish={() => { setError(''); setSheet('finish'); }} />
-
-      <ExercisePickerModal
-        visible={picker !== null}
-        title={picker?.replacementKey ? '替换动作' : '添加动作'}
-        onClose={() => setPicker(null)}
-        onSelect={selectExercise}
-        customExercises={customExercises}
-        onCreateCustomExercise={createCustomExercise}
-      />
+      <RestDock session={session} onStart={startNext} onAdjust={adjustRest} onSkip={skipRest} />
+      <ExercisePickerModal visible={picker !== null} title={picker?.replacementKey ? '替换动作' : '添加动作'}
+        onClose={() => setPicker(null)} onSelect={selectExercise} />
 
       {illustration && (
-        <SheetView title={illustration.name} close={() => setIllustration(null)}>
-          <ExerciseIllustration exercise={illustration} width={230} height={170} />
-          {illustration.cues.map((cue, index) => <Text key={index} style={ui.text}>{cue}</Text>)}
+        <SheetView title="动作示范" close={() => setIllustration(null)}>
+          <ExerciseDetails exercise={illustration} />
+        </SheetView>
+      )}
+
+      {menuItem && (
+        <SheetView title={menuItem.name} close={() => setExerciseMenu(null)}>
+          {menuItem.cues && <Text style={ui.muted}>{menuItem.cues}</Text>}
+          {menuDefinition && <Action icon="play-circle-outline" onPress={() => {
+            setExerciseMenu(null);
+            setIllustration(menuDefinition);
+          }}>查看示范与要领</Action>}
+          <Action icon="swap-horizontal" onPress={() => {
+            setExerciseMenu(null);
+            setPicker({ replacementKey: menuItem.key });
+          }}>从动作库替换</Action>
+          {menuItem.exercise_id !== menuItem.original.exercise_id && (
+            <Action onPress={() => { switchAlternative(menuItem.key, null); setExerciseMenu(null); }}>恢复原动作</Action>
+          )}
+          {menuItem.original.alternatives?.filter((choice) => choice.exercise_id !== menuItem.exercise_id).map((choice) => (
+            <Action key={choice.exercise_id} onPress={() => { switchAlternative(menuItem.key, choice); setExerciseMenu(null); }}>
+              换 {choice.name}
+            </Action>
+          ))}
+          {menuItem.grip !== '不适用' && <View style={ui.wrap}>
+            {(['正常握', '窄握'] as const).map((grip) => <Action key={grip} selected={menuItem.grip === grip}
+              onPress={() => updateExercise(menuItem.key, (item) => ({ ...item, grip }))}>{grip}</Action>)}
+          </View>}
+          <View style={ui.wrap}>
+            {LIFT_MODES.map((mode) => <Action key={mode} selected={menuItem.mode === mode}
+              onPress={() => updateExercise(menuItem.key, (item) => ({ ...item, mode }))}>{mode}</Action>)}
+          </View>
+          <Action danger icon="trash-can-outline" onPress={() => removeItem(menuItem.key)}>删除此动作</Action>
         </SheetView>
       )}
 
@@ -724,15 +828,28 @@ export default function WorkoutScreen() {
 }
 
 const styles = StyleSheet.create({
-  set: { borderWidth: 1, borderColor: colors.border, borderRadius: 12, paddingHorizontal: 9, backgroundColor: colors.bg },
-  expanded: { borderColor: '#6C8348' },
-  setTitle: { flex: 1, minHeight: 56, justifyContent: 'center', paddingVertical: 7, gap: 2 },
-  details: { gap: 9, paddingBottom: 10 },
-  number: { flex: 1, minWidth: 54, textAlign: 'center', fontVariant: ['tabular-nums'] },
+  header: { gap: 10, paddingHorizontal: 14, paddingVertical: 10, borderBottomWidth: 1, borderColor: colors.border, backgroundColor: colors.panel },
+  workoutCard: { gap: 8, paddingHorizontal: 12 },
+  set: { borderWidth: 1, borderColor: colors.border, borderRadius: 13, padding: 6, gap: 2, backgroundColor: colors.bg },
+  expanded: { borderColor: colors.accentBorder },
+  completedSet: { backgroundColor: '#10201A' },
+  setLine: { flexDirection: 'row', alignItems: 'center', gap: 5 },
+  setIndex: { width: 35, alignItems: 'center', justifyContent: 'center' },
+  setAction: { paddingHorizontal: 6 },
+  doneIcon: { minWidth: 44, alignItems: 'center' },
+  warmup: { color: colors.warning, fontSize: 12, fontWeight: '700' },
+  details: { gap: 9, padding: 4 },
+  number: { flex: 1, minWidth: 44, textAlign: 'center', paddingHorizontal: 2 },
+  columnLabels: { flexDirection: 'row', alignItems: 'center', gap: 5, paddingHorizontal: 7 },
+  columnIndex: { width: 35, textAlign: 'center' },
+  columnField: { flex: 1, textAlign: 'center' },
+  columnActions: { width: 93 },
   invalid: { borderColor: colors.warning },
-  pair: { borderLeftWidth: 3, borderColor: colors.accent, paddingLeft: 8, gap: 7 },
+  pair: { gap: 5 },
   dock: { gap: 8, padding: 12, borderTopWidth: 1, borderColor: colors.border, backgroundColor: colors.panel },
-  timer: { color: colors.accent, fontSize: 23, fontWeight: '800', fontVariant: ['tabular-nums'] },
-  backdrop: { flex: 1, justifyContent: 'flex-end', backgroundColor: '#0009' },
-  sheet: { flexGrow: 0, maxHeight: '94%', backgroundColor: colors.panel, borderTopLeftRadius: 22, borderTopRightRadius: 22 },
+  timer: { color: colors.accent, fontSize: 33, fontWeight: '800', fontVariant: ['tabular-nums'], minWidth: 104 },
+  timerDone: { color: colors.warning },
+  addExercise: { borderStyle: 'dashed', borderColor: colors.accentBorder, backgroundColor: colors.accentWash, minHeight: 58 },
+  backdrop: ui.backdrop,
+  sheet: ui.sheet,
 });
