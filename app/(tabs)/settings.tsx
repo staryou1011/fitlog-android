@@ -7,7 +7,10 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { Action, Badge, colors, errorMessage, ui, type IconName } from '../../src/theme/theme';
 import { UpdateModal } from '../../src/components/UpdateModal';
 import { DashboardSyncModal, SyncTime } from '../../src/components/DashboardSync';
-import { DEFAULT_SETTINGS, getAppSettings, saveAppSettings, type AppSettings } from '../../src/db/database';
+import {
+  DEFAULT_SETTINGS, getAppSettings, getWorkoutUploadConfig, saveAppSettings, saveWorkoutUploadConfig,
+  type AppSettings, type WorkoutUploadConfig,
+} from '../../src/db/database';
 import { buildDownloadUrl, checkLatestRelease, getAppVersion, type ReleaseCheckResult } from '../../src/services/githubUpdater';
 
 const appVersion = getAppVersion();
@@ -31,12 +34,13 @@ export default function SettingsScreen() {
   const [error, setError] = useState('');
   const [release, setRelease] = useState<ReleaseCheckResult | null>(null);
   const [dashboardSettings, setDashboardSettings] = useState(false);
+  const [uploadConfig, setUploadConfig] = useState<WorkoutUploadConfig>({ repo: '', branch: 'main', rootPath: 'inbox/workouts' });
   const busy = operation !== null;
 
   useEffect(() => {
     let live = true;
-    void getAppSettings().then(
-      (value) => { if (live) setSettings(value); },
+    void Promise.all([getAppSettings(), getWorkoutUploadConfig()]).then(
+      ([value, upload]) => { if (live) { setSettings(value); setUploadConfig(upload); } },
       (reason) => { if (live) setError(errorMessage(reason)); },
     ).finally(() => { if (live) setLoading(false); });
     return () => { live = false; };
@@ -48,6 +52,17 @@ export default function SettingsScreen() {
     if (!/^[\w.-]+\/[\w.-]+$/.test(githubRepo)) throw new Error('GitHub 仓库格式为 用户名/仓库名');
     buildDownloadUrl('https://github.com', mirrorPrefix);
     return { ...settings, githubRepo, mirrorPrefix };
+  }
+
+  function cleanUploadSettings(): WorkoutUploadConfig {
+    const repo = uploadConfig.repo.trim();
+    const branch = uploadConfig.branch.trim() || 'main';
+    const rootPath = uploadConfig.rootPath.trim() || 'inbox/workouts';
+    if (repo && !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) throw new Error('训练上传仓库格式应为 owner/repo');
+    if (!/^[A-Za-z0-9._/-]+$/.test(branch) || branch.includes('..')) throw new Error('训练上传分支格式无效');
+    const pathParts = rootPath.split('/');
+    if (!/^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/.test(rootPath) || pathParts.some((part) => part === '.' || part === '..')) throw new Error('训练上传目录格式无效');
+    return { repo, branch, rootPath };
   }
 
   async function run(action: () => Promise<void>, kind: 'update' | 'settings' = 'settings') {
@@ -65,8 +80,11 @@ export default function SettingsScreen() {
 
   async function save() {
     const value = cleanSettings();
+    const upload = cleanUploadSettings();
     await saveAppSettings(value);
+    await saveWorkoutUploadConfig(upload);
     setSettings(value);
+    setUploadConfig(upload);
     setStatus('已保存');
   }
 
@@ -116,6 +134,19 @@ export default function SettingsScreen() {
           <SectionHeading icon="calendar-sync-outline">看板同步</SectionHeading>
           <SyncTime />
           <Action icon="cog-outline" onPress={() => setDashboardSettings(true)}>实时更新源与导入</Action>
+        </View>
+        <View style={ui.card}>
+          <SectionHeading icon="cloud-upload-outline">训练记录上传</SectionHeading>
+          <Text style={ui.muted}>仓库留空时复用已配置的看板 GitHub 源，上传目录默认为 inbox/workouts。</Text>
+          <Text style={ui.label}>上传仓库（owner/repo，可选）</Text>
+          <TextInput value={uploadConfig.repo} onChangeText={(repo) => setUploadConfig({ ...uploadConfig, repo })}
+            autoCapitalize="none" autoCorrect={false} editable={!loading && !busy} placeholder="复用看板同步源" placeholderTextColor={colors.muted} style={ui.input} />
+          <Text style={ui.label}>上传分支</Text>
+          <TextInput value={uploadConfig.branch} onChangeText={(branch) => setUploadConfig({ ...uploadConfig, branch })}
+            autoCapitalize="none" autoCorrect={false} editable={!loading && !busy} placeholder="main" placeholderTextColor={colors.muted} style={ui.input} />
+          <Text style={ui.label}>上传目录</Text>
+          <TextInput value={uploadConfig.rootPath} onChangeText={(rootPath) => setUploadConfig({ ...uploadConfig, rootPath })}
+            autoCapitalize="none" autoCorrect={false} editable={!loading && !busy} placeholder="inbox/workouts" placeholderTextColor={colors.muted} style={ui.input} />
         </View>
         <View style={ui.card}>
           <View style={[ui.row, { justifyContent: 'space-between' }]}>

@@ -2,7 +2,7 @@ import { buildWorkoutLog } from '../src/services/logExport';
 import { createWorkoutSession } from '../src/db/database';
 import { validateDashboardFeed } from '../src/services/dashboardFeedSchema';
 import { DEFAULT_PLAN } from '../src/data/defaultPlan';
-import type { DashboardFeedV2 } from '../src/types/dashboardFeed';
+import type { DashboardFeedV2, DashboardFeedV3 } from '../src/types/dashboardFeed';
 import type { LoadType } from '../src/types/workout';
 
 function v2Feed(): DashboardFeedV2 {
@@ -54,18 +54,44 @@ function v2Feed(): DashboardFeedV2 {
   };
 }
 
-describe('dashboard-feed revision 2', () => {
+describe('dashboard-feed revision 2 and 3 compatibility', () => {
   test('validates the new energy, actual training and nutrition contract with nulls', () => {
     const feed = validateDashboardFeed(v2Feed()) as DashboardFeedV2;
     expect(feed).toMatchObject({ feed_revision: 2 });
     expect(feed.days['2026-12-25'].energy_balance?.estimated_deficit_kcal).toBeNull();
   });
 
+  test('accepts revision 3 history and exercise trend series while keeping revision 2 fields', () => {
+    const feed = {
+      ...v2Feed(),
+      feed_revision: 3 as const,
+      history_series: {
+        weight: [{ date: '2026-12-25', weight_kg: null }],
+        energy: [{ date: '2026-12-25', intake_kcal: 1900, estimated_tdee_kcal: 2200, estimated_deficit_kcal: 300, diet_complete: true }],
+      },
+      exercise_trends: [{
+        exercise_id: 'barbell_bench_press', name: '杠铃卧推', grip: '正常握', load_type: 'weighted' as const,
+        points: [{ date: '2026-12-25', session_id: 'session-1', representative_weight_kg: 60,
+          average_working_weight_kg: 57.5, extra_load_kg: null, total_reps: 64, working_sets: 8,
+          volume_kg: 3680, max_reps: 8, source: 'workbook' }],
+      }],
+    };
+    const parsed = validateDashboardFeed(feed) as DashboardFeedV3;
+    expect(parsed.feed_revision).toBe(3);
+    expect((parsed as typeof feed).exercise_trends[0].points[0].session_id).toBe('session-1');
+  });
+
   test('rejects unsupported revisions and invalid energy status', () => {
-    expect(() => validateDashboardFeed({ ...v2Feed(), feed_revision: 3 } as unknown)).toThrow(/feed_revision/);
+    expect(() => validateDashboardFeed({ ...v2Feed(), feed_revision: 4 } as unknown)).toThrow(/feed_revision/);
     const invalid = v2Feed();
     invalid.days['2026-12-25'].energy_balance!.status = 'unknown' as never;
     expect(() => validateDashboardFeed(invalid)).toThrow(/status/);
+    const incompleteDeficit = {
+      ...v2Feed(), feed_revision: 3 as const,
+      history_series: { weight: [], energy: [{ date: '2026-12-25', intake_kcal: 1900, estimated_tdee_kcal: 2200, estimated_deficit_kcal: 300, diet_complete: false }] },
+      exercise_trends: [],
+    };
+    expect(() => validateDashboardFeed(incompleteDeficit)).toThrow(/diet_complete/);
   });
 
   test('validates sparse bench progress, null weight, incomplete deficit and nested meals deterministically', () => {

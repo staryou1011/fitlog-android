@@ -89,8 +89,8 @@ jobs:
               buildTypes.release.signingConfig = signingConfigs.release
           }
           GRADLE
-          elif [[ "$GITHUB_EVENT_NAME" == push ]]; then
-            echo '::error::A tagged release requires all four Android signing secrets.'
+          elif [[ "$GITHUB_EVENT_NAME" == push || "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            echo '::error::This Android build requires all four Android signing secrets.'
             exit 1
           else
             echo '::warning::Release signing requires all four Android secrets. This APK uses the Expo template debug key.'
@@ -102,10 +102,12 @@ jobs:
           GRADLE
           fi
           unset ANDROID_KEYSTORE_BASE64
+          node ../scripts/verify-android-release.js --require-release-signing
           ./gradlew assembleRelease --no-daemon
 
       - name: Stage APK and checksum
         run: |
+          node scripts/verify-apk-signature.js android/app/build/outputs/apk/release/app-release.apk
           mkdir -p dist/release
           cp android/app/build/outputs/apk/release/app-release.apk "dist/release/$APK_NAME"
           cd dist/release

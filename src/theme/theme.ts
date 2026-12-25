@@ -70,11 +70,11 @@ export function Action({
   children != null && createElement(Text, { style: [styles.buttonText, { color: foreground }] }, children));
 }
 
-export function Badge({ children, tone = 'neutral', icon }: { children: ReactNode; tone?: Tone; icon?: IconName }) {
+export function Badge({ children, tone = 'neutral', icon, numberOfLines }: { children: ReactNode; tone?: Tone; icon?: IconName; numberOfLines?: number }) {
   const { foreground, background } = tones[tone];
   return createElement(View, { style: [styles.badge, { backgroundColor: background }] },
     icon && createElement(MaterialCommunityIcons, { name: icon, size: 13, color: foreground }),
-    createElement(Text, { style: [styles.badgeText, { color: foreground }] }, children));
+    createElement(Text, { style: [styles.badgeText, { color: foreground }], numberOfLines: numberOfLines ?? 1 }, children));
 }
 
 export function confirmDelete(title: string, message: string, onConfirm: () => void, verb = '删除') {
@@ -101,5 +101,5 @@ const styles = StyleSheet.create({
   dimmed: { opacity: 0.55 },
   buttonText: { ...numeric, flexShrink: 1, textAlign: 'center', fontSize: 14, fontWeight: '700' },
   badge: { alignSelf: 'flex-start', flexDirection: 'row', alignItems: 'center', gap: 4, paddingHorizontal: 9, paddingVertical: 4, borderRadius: 999 },
-  badgeText: { ...numeric, fontSize: 11, lineHeight: 16, fontWeight: '700' },
+  badgeText: { ...numeric, flexShrink: 1, fontSize: 11, lineHeight: 16, fontWeight: '700' },
 });

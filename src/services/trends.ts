@@ -1,0 +1,141 @@
+import { getDashboardDays, getDashboardSyncInfo, getLocalExerciseTrends } from '../db/database';
+import type {
+  ActualExercise, ActualLoadType, DashboardHistorySeries, DailyDashboardEntry,
+  ExerciseTrendPoint, ExerciseTrendSeries,
+} from '../types/dashboardFeed';
+import { moveDashboardDate } from './dashboardDates';
+
+export type TrendRange = 7 | 14 | 30 | 'all';
+
+export interface TrendSnapshot {
+  first: string;
+  last: string;
+  weight: Array<{ date: string; value: number | null }>;
+  energy: Array<{ date: string; intake: number | null; tdee: number | null; deficit: number | null; complete: boolean }>;
+  exercises: ExerciseTrendSeries[];
+}
+
+export function trendRangeStart(last: string, range: TrendRange) {
+  return range === 'all' ? '0001-01-01' : moveDashboardDate(last, -(range - 1));
+}
+
+function dateInRange(date: string, first: string, last: string) {
+  return date >= first && date <= last;
+}
+
+function fromActualExercise(date: string, sessionId: string | null, exercise: ActualExercise): ExerciseTrendPoint {
+  const working = exercise.sets.filter((set) => !set.is_warmup);
+  const reps = working.map((set) => set.reps).filter((value): value is number => typeof value === 'number' && Number.isFinite(value));
+  const weights = working.map((set) => set.weight_kg).filter((value): value is number => typeof value === 'number' && Number.isFinite(value));
+  const extras = working.map((set) => set.extra_load_kg).filter((value): value is number => typeof value === 'number' && Number.isFinite(value));
+  const loadType = exercise.load_type;
+  const volume = working.reduce((sum, set) => {
+    const load = loadType === 'bodyweight_plus' ? set.extra_load_kg : set.weight_kg;
+    return sum + (typeof load === 'number' && typeof set.reps === 'number' ? load * set.reps : 0);
+  }, 0);
+  return {
+    date, session_id: sessionId,
+    representative_weight_kg: loadType === 'weighted' && weights.length ? Math.max(...weights) : null,
+    average_working_weight_kg: loadType === 'weighted' && weights.length ? weights.reduce((sum, value) => sum + value, 0) / weights.length : null,
+    extra_load_kg: loadType === 'bodyweight_plus' && extras.length ? Math.max(...extras) : null,
+    total_reps: reps.length ? reps.reduce((sum, value) => sum + value, 0) : null,
+    working_sets: working.length, volume_kg: loadType === 'bodyweight' ? null : volume,
+    max_reps: reps.length ? Math.max(...reps) : null, source: 'workbook',
+  };
+}
+
+function deriveFeedExerciseTrends(days: DailyDashboardEntry[]): ExerciseTrendSeries[] {
+  const result = new Map<string, ExerciseTrendSeries>();
+  for (const day of days) {
+    const actual = day.actual_training;
+    if (!actual?.has_workout) continue;
+    for (const exercise of actual.exercises) {
+      const key = `${exercise.exercise_id ?? exercise.name}|${exercise.grip ?? ''}`;
+      const current = result.get(key) ?? {
+        exercise_id: exercise.exercise_id ?? exercise.name, name: exercise.name,
+        grip: exercise.grip ?? null, load_type: exercise.load_type, points: [],
+      };
+      current.points.push(fromActualExercise(day.date, actual.session_id ?? null, exercise));
+      result.set(key, current);
+    }
+  }
+  return Array.from(result.values());
+}
+
+export function pointKey(point: Pick<ExerciseTrendPoint, 'session_id' | 'date' | 'source'>) {
+  return point.session_id ? `session:${point.session_id}` : `date:${point.date}|${point.source}`;
+}
+
+export function mergeExerciseTrends(feed: ExerciseTrendSeries[], local: ExerciseTrendSeries[]) {
+  const result = new Map<string, ExerciseTrendSeries>();
+  for (const group of [...feed, ...local]) {
+    const key = `${group.exercise_id}|${group.grip ?? ''}`;
+    const current = result.get(key) ?? { ...group, points: [] };
+    const known = new Map(current.points.map((point) => [pointKey(point), point]));
+    for (const point of group.points) {
+      const pointKeyValue = pointKey(point);
+      const fallbackKey = point.session_id
+        ? Array.from(known.entries()).find(([, existing]) => existing.date === point.date && !existing.session_id)?.[0]
+        : Array.from(known.entries()).find(([, existing]) => existing.date === point.date && (existing.source === 'workbook' || point.source === 'local'))?.[0];
+      const resolvedKey = fallbackKey ?? pointKeyValue;
+      const previous = known.get(resolvedKey);
+      if (!previous || point.source === 'local') {
+        if (resolvedKey !== pointKeyValue) known.delete(resolvedKey);
+        known.set(pointKeyValue, point);
+      }
+    }
+    current.name = group.name || current.name;
+    current.load_type = group.load_type || current.load_type;
+    current.points = Array.from(known.values()).sort((a, b) => a.date.localeCompare(b.date) || (a.session_id ?? '').localeCompare(b.session_id ?? ''));
+    result.set(key, current);
+  }
+  return Array.from(result.values()).sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'));
+}
+
+function historyFromDays(days: DailyDashboardEntry[], first: string, last: string): DashboardHistorySeries {
+  return {
+    weight: days.filter((day) => dateInRange(day.date, first, last)).map((day) => ({ date: day.date, weight_kg: day.energy_balance?.morning_weight_kg ?? null })),
+    energy: days.filter((day) => dateInRange(day.date, first, last)).map((day) => ({
+      date: day.date, intake_kcal: day.energy_balance?.intake_kcal ?? null,
+      estimated_tdee_kcal: day.energy_balance?.estimated_tdee_kcal ?? null,
+      estimated_deficit_kcal: day.energy_balance?.diet_complete ? day.energy_balance.estimated_deficit_kcal : null,
+      diet_complete: day.energy_balance?.diet_complete ?? false,
+    })),
+  };
+}
+
+function seriesOrFallback(series: DashboardHistorySeries | null | undefined, days: DailyDashboardEntry[], first: string, last: string) {
+  if (!series) return historyFromDays(days, first, last);
+  const fallback = historyFromDays(days, first, last);
+  const weights = series.weight.filter((point) => dateInRange(point.date, first, last));
+  const energy = series.energy.filter((point) => dateInRange(point.date, first, last));
+  return { weight: weights.length ? weights : fallback.weight, energy: energy.length ? energy : fallback.energy };
+}
+
+export async function getTrendSnapshot(last: string, range: TrendRange): Promise<TrendSnapshot> {
+  const first = trendRangeStart(last, range);
+  const [info, days, local] = await Promise.all([
+    getDashboardSyncInfo(), getDashboardDays(first, last), getLocalExerciseTrends(first, last),
+  ]);
+  const history = seriesOrFallback(info.historySeries, days, first, last);
+  const feedGroups = (info.exerciseTrends ?? deriveFeedExerciseTrends(days)).map((group) => ({
+    ...group, points: group.points.filter((point) => dateInRange(point.date, first, last)),
+  })).filter((group) => group.points.length);
+  const exercises = mergeExerciseTrends(feedGroups, local);
+  return {
+    first, last,
+    weight: history.weight.map((point) => ({ date: point.date, value: point.weight_kg })),
+    energy: history.energy.map((point) => ({ date: point.date, intake: point.intake_kcal, tdee: point.estimated_tdee_kcal, deficit: point.diet_complete ? point.estimated_deficit_kcal : null, complete: point.diet_complete })),
+    exercises,
+  };
+}
+
+export function exerciseTrendKey(series: Pick<ExerciseTrendSeries, 'exercise_id' | 'grip'>) {
+  return `${series.exercise_id}|${series.grip ?? ''}`;
+}
+
+export function representativeValue(point: ExerciseTrendPoint, loadType: ActualLoadType) {
+  if (loadType === 'weighted') return point.representative_weight_kg;
+  if (loadType === 'bodyweight_plus') return point.extra_load_kg;
+  return point.max_reps;
+}

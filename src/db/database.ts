@@ -3,7 +3,10 @@ import { DEFAULT_PLAN } from '../data/defaultPlan';
 import { BUILTIN_EXERCISES } from '../data/exerciseLibrary';
 import { correctRest, type ActiveRest } from '../services/restTimer';
 import { isDashboardDate, localDateKey } from '../services/dashboardDates';
-import type { DailyDashboardEntry, DashboardFeed, DashboardSource, DashboardSyncState } from '../types/dashboardFeed';
+import type {
+  DailyDashboardEntry, DashboardFeed, DashboardSource, DashboardHistorySeries, DashboardSyncState,
+  ExerciseTrendPoint, ExerciseTrendSeries,
+} from '../types/dashboardFeed';
 import type {
   DayType, LoadType, LoggedCardioV1, LoggedSetV1, PlanDay, PlanExercise, PlanSetTemplate, SetType, WorkoutPlanV1,
 } from '../types/workout';
@@ -83,6 +86,12 @@ export interface AppSettings {
   githubRepo: string;
   mirrorPrefix: string;
   keepAwake: boolean;
+}
+
+export interface WorkoutUploadConfig {
+  repo: string;
+  branch: string;
+  rootPath: string;
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -235,8 +244,108 @@ const schema = `
     date TEXT PRIMARY KEY,
     body TEXT NOT NULL
   );
+  CREATE TABLE IF NOT EXISTS day_templates (
+    template_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    source_plan_id TEXT,
+    source_day_id TEXT,
+    day_type TEXT NOT NULL,
+    body TEXT NOT NULL,
+    is_builtin INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    deleted_at TEXT
+  );
+  CREATE TABLE IF NOT EXISTS day_template_exercises (
+    template_id TEXT NOT NULL REFERENCES day_templates(template_id) ON DELETE CASCADE,
+    position INTEGER NOT NULL,
+    exercise_id TEXT NOT NULL,
+    body TEXT NOT NULL,
+    PRIMARY KEY (template_id, position)
+  );
+  CREATE TABLE IF NOT EXISTS calendar_assignments (
+    date TEXT PRIMARY KEY,
+    assignment_type TEXT NOT NULL CHECK (assignment_type IN ('template', 'rest', 'clear')),
+    template_id TEXT,
+    day_snapshot TEXT,
+    source TEXT NOT NULL CHECK (source IN ('manual', 'feed', 'default')),
+    updated_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS cloud_uploads (
+    session_id TEXT PRIMARY KEY,
+    path TEXT NOT NULL,
+    payload_hash TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('pending', 'uploaded', 'failed', 'conflict')),
+    remote_sha TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    updated_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS calendar_assignment_range ON calendar_assignments(date);
+  CREATE INDEX IF NOT EXISTS trend_sessions_date ON workout_sessions(json_extract(body, '$.date'));
   CREATE INDEX IF NOT EXISTS workout_calendar_date ON workout_sessions(json_extract(body, '$.date'));
 `;
+
+export interface DayTemplate {
+  template_id: string;
+  name: string;
+  source_plan_id: string | null;
+  source_day_id: string | null;
+  day_type: DayType;
+  day: PlanDay;
+  is_builtin: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export type CalendarAssignmentType = 'template' | 'rest' | 'clear';
+export type CalendarAssignmentSource = 'manual' | 'feed' | 'default';
+
+export type CloudUploadStatus = 'pending' | 'uploaded' | 'failed' | 'conflict';
+export interface CloudUploadRecord {
+  session_id: string;
+  path: string;
+  payload_hash: string;
+  status: CloudUploadStatus;
+  remote_sha: string | null;
+  attempts: number;
+  last_error: string | null;
+  updated_at: string;
+}
+
+export interface CalendarAssignment {
+  date: string;
+  assignment_type: CalendarAssignmentType;
+  template_id: string | null;
+  day_snapshot: PlanDay | null;
+  source: CalendarAssignmentSource;
+  updated_at: string;
+}
+
+async function ensureDayTemplateLibrary(db: SQLiteDatabase) {
+  const plans = await readPlans(db, null);
+  for (const local of plans) {
+    if (local.isFree) continue;
+    for (const day of local.plan.days) {
+      const templateId = `plan:${local.plan.plan_id}:${day.day_id}`;
+      const now = new Date().toISOString();
+      const inserted = await db.runAsync(
+        `INSERT OR IGNORE INTO day_templates
+          (template_id, name, source_plan_id, source_day_id, day_type, body, is_builtin, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        templateId, day.title, local.plan.plan_id, day.day_id, day.day_type, JSON.stringify(day),
+        local.plan.plan_id === DEFAULT_PLAN.plan_id ? 1 : 0, now, now,
+      );
+      if (inserted.changes <= 0) continue;
+      for (const [position, exercise] of day.exercises.entries()) {
+        await db.runAsync(
+          `INSERT OR IGNORE INTO day_template_exercises (template_id, position, exercise_id, body) VALUES (?, ?, ?, ?)`,
+          templateId, position, exercise.exercise_id, JSON.stringify(exercise),
+        );
+      }
+    }
+  }
+}
 
 let dbPromise: Promise<SQLiteDatabase> | undefined;
 let queue: Promise<unknown> = Promise.resolve();
@@ -259,6 +368,9 @@ function getDatabase(): Promise<SQLiteDatabase> {
           const initial = await readActivePlanId(db);
           if (initial) await selectPlan(db, initial);
         }
+         await ensureDayTemplateLibrary(db);
+         const schemaVersion = await db.getFirstAsync<{ user_version: number }>('PRAGMA user_version');
+         if ((schemaVersion?.user_version ?? 0) < 1) await db.execAsync('PRAGMA user_version = 1;');
       });
       return db;
     } catch (error) {
@@ -334,6 +446,7 @@ export function savePlan(plan: WorkoutPlanV1, activate = false): Promise<void> {
   return access((db) => db.withTransactionAsync(async () => {
     if (!plan.days.length) throw new Error('请至少添加一个训练日');
     await writePlan(db, plan, false);
+    await ensureDayTemplateLibrary(db);
     if (activate) await selectPlan(db, plan.plan_id);
   }));
 }
@@ -345,6 +458,7 @@ export function createPlan(plan: WorkoutPlanV1, activate = false): Promise<void>
       throw new Error('该训练计划编号已存在');
     }
     await writePlan(db, plan, false);
+    await ensureDayTemplateLibrary(db);
     if (activate) await selectPlan(db, plan.plan_id);
   }));
 }
@@ -420,6 +534,162 @@ async function readPlans(db: SQLiteDatabase, planId: string | null, activeId?: s
 
 export function listPlans(): Promise<LocalPlan[]> {
   return access(async (db) => readPlans(db, null, await readActivePlanId(db)));
+}
+
+async function readDayTemplateRows(db: SQLiteDatabase): Promise<DayTemplate[]> {
+  const rows = await db.getAllAsync<{
+    template_id: string; name: string; source_plan_id: string | null; source_day_id: string | null;
+    day_type: DayType; body: string; is_builtin: number; created_at: string; updated_at: string;
+  }>('SELECT template_id, name, source_plan_id, source_day_id, day_type, body, is_builtin, created_at, updated_at FROM day_templates WHERE deleted_at IS NULL ORDER BY is_builtin DESC, updated_at DESC, name');
+  return rows.map((row) => ({ ...row, day: JSON.parse(row.body) as PlanDay, is_builtin: Boolean(row.is_builtin) }));
+}
+
+export function listDayTemplates(): Promise<DayTemplate[]> {
+  return access((db) => readDayTemplateRows(db));
+}
+
+export function saveDayTemplate(template: DayTemplate): Promise<void> {
+  return access((db) => db.withTransactionAsync(async () => {
+    const now = new Date().toISOString();
+    await db.runAsync(
+      `INSERT INTO day_templates
+        (template_id, name, source_plan_id, source_day_id, day_type, body, is_builtin, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(template_id) DO UPDATE SET name = excluded.name, day_type = excluded.day_type,
+         body = excluded.body, updated_at = excluded.updated_at, deleted_at = NULL`,
+      template.template_id, template.name, template.source_plan_id, template.source_day_id,
+      template.day_type, JSON.stringify(template.day), template.is_builtin ? 1 : 0,
+      template.created_at || now, now,
+    );
+    await db.runAsync('DELETE FROM day_template_exercises WHERE template_id = ?', template.template_id);
+    for (const [position, exercise] of template.day.exercises.entries()) {
+      await db.runAsync('INSERT INTO day_template_exercises (template_id, position, exercise_id, body) VALUES (?, ?, ?, ?)',
+        template.template_id, position, exercise.exercise_id, JSON.stringify(exercise));
+    }
+  }));
+}
+
+export function deleteDayTemplate(templateId: string): Promise<void> {
+  return access((db) => db.withTransactionAsync(async () => {
+    const row = await db.getFirstAsync<{ is_builtin: number }>('SELECT is_builtin FROM day_templates WHERE template_id = ?', templateId);
+    if (row?.is_builtin) throw new Error('预置日计划不能删除，请先复制后编辑');
+    const now = new Date().toISOString();
+    await db.runAsync('UPDATE day_templates SET deleted_at = ?, updated_at = ? WHERE template_id = ?', now, now, templateId);
+  }));
+}
+
+function mapCalendarAssignment(row: {
+  date: string; assignment_type: CalendarAssignmentType; template_id: string | null;
+  day_snapshot: string | null; source: CalendarAssignmentSource; updated_at: string;
+}): CalendarAssignment {
+  return { ...row, day_snapshot: row.day_snapshot ? JSON.parse(row.day_snapshot) as PlanDay : null };
+}
+
+export function getCalendarAssignment(date: string): Promise<CalendarAssignment | null> {
+  return access(async (db) => {
+    const row = await db.getFirstAsync<{
+      date: string; assignment_type: CalendarAssignmentType; template_id: string | null;
+      day_snapshot: string | null; source: CalendarAssignmentSource; updated_at: string;
+    }>('SELECT date, assignment_type, template_id, day_snapshot, source, updated_at FROM calendar_assignments WHERE date = ?', date);
+    return row ? mapCalendarAssignment(row) : null;
+  });
+}
+
+export function listCalendarAssignments(first: string, last: string): Promise<CalendarAssignment[]> {
+  return access(async (db) => {
+    const rows = await db.getAllAsync<{
+      date: string; assignment_type: CalendarAssignmentType; template_id: string | null;
+      day_snapshot: string | null; source: CalendarAssignmentSource; updated_at: string;
+    }>('SELECT date, assignment_type, template_id, day_snapshot, source, updated_at FROM calendar_assignments WHERE date BETWEEN ? AND ? ORDER BY date', first, last);
+    return rows.map(mapCalendarAssignment);
+  });
+}
+
+export function setCalendarAssignment(
+  date: string, assignmentType: CalendarAssignmentType, templateId: string | null = null,
+  source: CalendarAssignmentSource = 'manual',
+): Promise<void> {
+  return access((db) => db.withTransactionAsync(async () => {
+    if (assignmentType === 'template' && !templateId) throw new Error('请选择日计划模板');
+    let snapshot: PlanDay | null = null;
+    if (assignmentType === 'template' && templateId) {
+      const row = await db.getFirstAsync<{ body: string }>('SELECT body FROM day_templates WHERE template_id = ? AND deleted_at IS NULL', templateId);
+      if (!row) throw new Error('找不到日计划模板');
+      snapshot = JSON.parse(row.body) as PlanDay;
+    }
+    const updatedAt = new Date().toISOString();
+    await db.runAsync(
+      `INSERT INTO calendar_assignments (date, assignment_type, template_id, day_snapshot, source, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(date) DO UPDATE SET assignment_type = excluded.assignment_type,
+         template_id = excluded.template_id, day_snapshot = excluded.day_snapshot,
+         source = excluded.source, updated_at = excluded.updated_at`,
+      date, assignmentType, templateId, snapshot ? JSON.stringify({ ...snapshot, day_id: `${templateId}:${date}` }) : null, source, updatedAt,
+    );
+  }));
+}
+
+export function deferCalendarAssignment(
+  fromDate: string,
+  toDate: string,
+  fallback?: { template_id: string | null; day_snapshot: PlanDay },
+): Promise<void> {
+  return access((db) => db.withTransactionAsync(async () => {
+    const row = await db.getFirstAsync<{
+      assignment_type: CalendarAssignmentType; template_id: string | null; day_snapshot: string | null;
+    }>('SELECT assignment_type, template_id, day_snapshot FROM calendar_assignments WHERE date = ?', fromDate);
+    if ((!row || row.assignment_type === 'clear') && !fallback) throw new Error('\u6ca1\u6709\u53ef\u987a\u5ef6\u7684\u8bad\u7ec3');
+    const assignmentType = row?.assignment_type ?? 'template';
+    if (assignmentType !== 'template') throw new Error('\u5f53\u5929\u6392\u671f\u4e0d\u662f\u53ef\u987a\u5ef6\u7684\u8bad\u7ec3');
+    const templateId = row?.template_id ?? fallback?.template_id ?? `deferred:${fromDate}:${toDate}`;
+    const day = row?.day_snapshot ? JSON.parse(row.day_snapshot) as PlanDay : fallback?.day_snapshot;
+    if (!day) throw new Error('\u6ca1\u6709\u53ef\u987a\u5ef6\u7684\u8bad\u7ec3');
+    const snapshot = { ...day, day_id: `${templateId ?? day.day_id}:${toDate}` };
+    const now = new Date().toISOString();
+    await db.runAsync(
+      `INSERT INTO calendar_assignments (date, assignment_type, template_id, day_snapshot, source, updated_at)
+       VALUES (?, 'template', ?, ?, 'manual', ?)
+       ON CONFLICT(date) DO UPDATE SET assignment_type = excluded.assignment_type,
+         template_id = excluded.template_id, day_snapshot = excluded.day_snapshot,
+         source = excluded.source, updated_at = excluded.updated_at`,
+      toDate, templateId, JSON.stringify(snapshot), now,
+    );
+    await db.runAsync(
+      `INSERT INTO calendar_assignments (date, assignment_type, template_id, day_snapshot, source, updated_at)
+       VALUES (?, 'clear', NULL, NULL, 'manual', ?)
+       ON CONFLICT(date) DO UPDATE SET assignment_type = 'clear', template_id = NULL,
+         day_snapshot = NULL, source = 'manual', updated_at = excluded.updated_at`,
+      fromDate, now,
+    );
+  }));
+}
+
+export function removeCalendarAssignment(date: string): Promise<void> {
+  return access((db) => db.runAsync('DELETE FROM calendar_assignments WHERE date = ?', date).then(() => undefined));
+}
+
+export function getCloudUpload(sessionId: string): Promise<CloudUploadRecord | null> {
+  return access(async (db) => db.getFirstAsync<CloudUploadRecord>(
+    'SELECT session_id, path, payload_hash, status, remote_sha, attempts, last_error, updated_at FROM cloud_uploads WHERE session_id = ?', sessionId,
+  ));
+}
+
+export function listCloudUploads(status?: CloudUploadStatus): Promise<CloudUploadRecord[]> {
+  return access(async (db) => status
+    ? db.getAllAsync<CloudUploadRecord>('SELECT session_id, path, payload_hash, status, remote_sha, attempts, last_error, updated_at FROM cloud_uploads WHERE status = ? ORDER BY updated_at DESC', status)
+    : db.getAllAsync<CloudUploadRecord>('SELECT session_id, path, payload_hash, status, remote_sha, attempts, last_error, updated_at FROM cloud_uploads ORDER BY updated_at DESC'));
+}
+
+export function saveCloudUpload(record: CloudUploadRecord): Promise<void> {
+  return access((db) => db.runAsync(
+    `INSERT INTO cloud_uploads (session_id, path, payload_hash, status, remote_sha, attempts, last_error, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(session_id) DO UPDATE SET path = excluded.path, payload_hash = excluded.payload_hash,
+       status = excluded.status, remote_sha = excluded.remote_sha, attempts = excluded.attempts,
+       last_error = excluded.last_error, updated_at = excluded.updated_at`,
+    record.session_id, record.path, record.payload_hash, record.status, record.remote_sha,
+    record.attempts, record.last_error, record.updated_at,
+  ).then(() => undefined));
 }
 
 function serializeSession(session: WorkoutSession): string {
@@ -498,11 +768,25 @@ export function startWorkout(planId: string, dayId: string, date?: string): Prom
       return active;
     }
     if (date && !isDashboardDate(date)) throw new Error('训练日期无效');
-    const [entry] = await readPlans(db, planId);
-    const day = entry?.plan.days.find((item) => item.day_id === dayId);
+    if (planId.startsWith('calendar:') && !date) throw new Error('手动日历排期需要训练日期');
+    let sourcePlanId: string | null = planId;
+    let day: PlanDay | undefined;
+    if (planId.startsWith('calendar:') && date) {
+      const assignment = await db.getFirstAsync<{ assignment_type: CalendarAssignmentType; day_snapshot: string | null; template_id: string | null }>(
+        'SELECT assignment_type, day_snapshot, template_id FROM calendar_assignments WHERE date = ?', date,
+      );
+      if (assignment?.assignment_type === 'template' && assignment.day_snapshot) {
+        day = JSON.parse(assignment.day_snapshot) as PlanDay;
+        sourcePlanId = assignment.template_id;
+      }
+    } else {
+      const [entry] = await readPlans(db, planId);
+      day = entry?.plan.days.find((item) => item.day_id === dayId);
+      sourcePlanId = entry?.isFree ? null : planId;
+    }
     if (!day) throw new Error('找不到这个训练日');
 
-    const session = createWorkoutSession(day, await randomId(db), entry.isFree ? null : planId, new Date(), date);
+    const session = createWorkoutSession(day, await randomId(db), sourcePlanId, new Date(), date);
     await db.withTransactionAsync(async () => {
       await db.runAsync('INSERT INTO workout_sessions VALUES (?, ?, ?, ?)',
         session.session_id, session.started_at, null, serializeSession(session));
@@ -541,6 +825,12 @@ export function correctHistoricalRest(sessionId: string, exerciseKey: string, se
     set.log.rest_before_delta_sec = deltaSec;
     await db.runAsync('UPDATE set_logs SET body = ? WHERE session_id = ? AND exercise_key = ? AND position = ?',
       JSON.stringify(set), sessionId, exerciseKey, position);
+    await db.runAsync(
+      `UPDATE cloud_uploads
+       SET status = 'pending', remote_sha = NULL, last_error = ?, updated_at = ?
+       WHERE session_id = ?`,
+      '本地记录已修改，等待重新上传', new Date().toISOString(), sessionId,
+    );
     return session;
   });
 }
@@ -595,6 +885,81 @@ export function listWorkoutHistory(): Promise<SessionSummary[]> {
   });
 }
 
+export function getLocalExerciseTrends(first: string, last: string): Promise<ExerciseTrendSeries[]> {
+  return access(async (db) => {
+    const rows = await db.getAllAsync<{ session_id: string; body: string }>(
+      "SELECT session_id, body FROM workout_sessions WHERE ended_at IS NOT NULL AND json_extract(body, '$.date') BETWEEN ? AND ? ORDER BY json_extract(body, '$.date'), session_id",
+      first, last,
+    );
+    const sessionIds = rows.map(({ session_id }) => session_id);
+    const setRows = sessionIds.length ? await db.getAllAsync<{ session_id: string; exercise_key: string; body: string }>(
+      "SELECT session_id, exercise_key, body FROM set_logs WHERE session_id IN (" + sessionIds.map(() => '?').join(',') + ") ORDER BY session_id, exercise_key, position",
+      ...sessionIds,
+    ) : [];
+    const setsBySession = new Map<string, Map<string, SessionSet[]>>();
+    for (const row of setRows) {
+      const byExercise = setsBySession.get(row.session_id) ?? new Map<string, SessionSet[]>();
+      const sets = byExercise.get(row.exercise_key) ?? [];
+      sets.push(JSON.parse(row.body) as SessionSet);
+      byExercise.set(row.exercise_key, sets);
+      setsBySession.set(row.session_id, byExercise);
+    }
+    const series = new Map<string, ExerciseTrendSeries>();
+    for (const row of rows) {
+      const stored = JSON.parse(row.body) as StoredSession;
+      const session = {
+        ...stored,
+        exercises: stored.exercises.map((exercise) => ({
+          ...exercise,
+          sets: setsBySession.get(stored.session_id)?.get(exercise.key) ?? [],
+        })),
+      } as WorkoutSession;
+      if (!session.ended_at) continue;
+      for (const exercise of session.exercises) {
+        const working = exercise.sets.filter(({ log }) => log.completed && log.set_type === '\u5de5\u4f5c\u7ec4');
+        if (!working.length) continue;
+        const fallbackType: LoadType = exercise.load_type ?? (exercise.load_basis === '\u81ea\u91cd' ? 'bodyweight'
+          : exercise.load_basis === '\u5916\u52a0\u8d1f\u91cd' ? 'bodyweight_plus' : 'weighted');
+        const loadCounts = new Map<LoadType, number>();
+        for (const { log } of working) {
+          const type = log.load_type ?? fallbackType;
+          loadCounts.set(type, (loadCounts.get(type) ?? 0) + 1);
+        }
+        const loadType = Array.from(loadCounts.entries()).sort((left, right) => right[1] - left[1])[0]?.[0] ?? fallbackType;
+        const completed = working.filter(({ log }) => (log.load_type ?? fallbackType) === loadType);
+        const weights = completed.map(({ log }) => log.actual_weight_kg ?? log.planned_weight_kg)
+          .filter((value): value is number => typeof value === 'number' && Number.isFinite(value));
+        const extras = completed.map(({ log }) => log.extra_load_kg ?? (loadType === 'bodyweight_plus' ? log.actual_weight_kg : null))
+          .filter((value): value is number => typeof value === 'number' && Number.isFinite(value));
+        const reps = completed.map(({ log }) => log.actual_reps)
+          .filter((value): value is number => typeof value === 'number' && Number.isFinite(value));
+        const volume = completed.reduce((sum, { log }) => {
+          const value = loadType === 'bodyweight_plus'
+            ? log.extra_load_kg ?? log.actual_weight_kg
+            : loadType === 'weighted' ? log.actual_weight_kg ?? log.planned_weight_kg : null;
+          return sum + (typeof value === 'number' && Number.isFinite(value) ? value * (log.actual_reps ?? 0) : 0);
+        }, 0);
+        const point: ExerciseTrendPoint = {
+          date: session.date, session_id: session.session_id,
+          representative_weight_kg: loadType === 'weighted' ? (weights.length ? Math.max(...weights) : null) : null,
+          average_working_weight_kg: loadType === 'weighted' && weights.length ? weights.reduce((sum, value) => sum + value, 0) / weights.length : null,
+          extra_load_kg: loadType === 'bodyweight_plus' && extras.length ? Math.max(...extras) : null,
+          total_reps: reps.length ? reps.reduce((sum, value) => sum + value, 0) : null,
+          working_sets: completed.length, volume_kg: loadType === 'bodyweight' ? null : volume,
+          max_reps: reps.length ? Math.max(...reps) : null, source: 'local',
+        };
+        const key = exercise.exercise_id + '|' + exercise.grip;
+        const entry = series.get(key) ?? {
+          exercise_id: exercise.exercise_id, name: exercise.name, grip: exercise.grip, load_type: loadType, points: [],
+        };
+        entry.points.push(point);
+        series.set(key, entry);
+      }
+    }
+    return Array.from(series.values());
+  });
+}
+
 export function listCustomExercises<T extends { id: string }>(): Promise<T[]> {
   return access(async (db) => {
     const rows = await db.getAllAsync<{ body: string }>('SELECT body FROM custom_exercises ORDER BY exercise_id');
@@ -640,12 +1005,28 @@ export function saveAppSettings(settings: AppSettings): Promise<void> {
   });
 }
 
+const DEFAULT_WORKOUT_UPLOAD_CONFIG: WorkoutUploadConfig = { repo: '', branch: 'main', rootPath: 'inbox/workouts' };
+
+export function getWorkoutUploadConfig(): Promise<WorkoutUploadConfig> {
+  return access(async (db) => {
+    const row = await db.getFirstAsync<{ value: string }>('SELECT value FROM app_settings WHERE key = ?', 'workout-upload');
+    return row ? { ...DEFAULT_WORKOUT_UPLOAD_CONFIG, ...JSON.parse(row.value) as Partial<WorkoutUploadConfig> } : DEFAULT_WORKOUT_UPLOAD_CONFIG;
+  });
+}
+
+export function saveWorkoutUploadConfig(config: WorkoutUploadConfig): Promise<void> {
+  return access((db) => db.runAsync('INSERT OR REPLACE INTO app_settings VALUES (?, ?)', 'workout-upload', JSON.stringify({
+    repo: config.repo.trim(), branch: config.branch.trim() || 'main', rootPath: config.rootPath.trim() || 'inbox/workouts',
+  })).then(() => undefined));
+}
+
 export const DEFAULT_DASHBOARD_SOURCE: DashboardSource = {
   mode: 'url', url: '', repo: '', branch: '', path: '', autoSync: true,
 };
 const defaultDashboardState: DashboardSyncState = {
   preview: true, lastSyncedAt: null, etag: null, error: null, coachNote: null, period: null,
   feedRevision: 1, energyProfile: null, trainingProgress: null, periodEnergySummary: null,
+  historySeries: null, exerciseTrends: null,
 };
 
 async function readDashboardSetting<T>(db: SQLiteDatabase, key: string, defaults: T): Promise<T> {
@@ -692,16 +1073,21 @@ export function saveDashboardFeed(feed: DashboardFeed | null, patch: Partial<Das
       }
       if (feed.coach_note !== undefined) patch = { ...patch, coachNote: feed.coach_note };
       if (feed.period_summary !== undefined) patch = { ...patch, period: feed.period_summary };
-      if ('feed_revision' in feed && feed.feed_revision === 2) {
+      if ('feed_revision' in feed && (feed.feed_revision === 2 || feed.feed_revision === 3)) {
         patch = {
           ...patch,
           feedRevision: feed.feed_revision,
           energyProfile: feed.energy_profile,
           trainingProgress: feed.training_progress,
           periodEnergySummary: feed.period_energy_summary,
+          historySeries: feed.feed_revision === 3 ? feed.history_series : null,
+          exerciseTrends: feed.feed_revision === 3 ? feed.exercise_trends : null,
         };
       } else {
-        patch = { ...patch, feedRevision: 1, energyProfile: null, trainingProgress: null, periodEnergySummary: null };
+        patch = {
+          ...patch, feedRevision: 1, energyProfile: null, trainingProgress: null, periodEnergySummary: null,
+          historySeries: null, exerciseTrends: null,
+        };
       }
     }
     await updateDashboardState(db, patch);
@@ -749,9 +1135,22 @@ export function getDashboardDayWorkouts(date: string, dayId: string | null, useN
     const activeWorkout = await db.getFirstAsync<{ session_id: string }>(
       'SELECT session_id FROM workout_sessions WHERE ended_at IS NULL',
     );
+    const assignmentRow = await db.getFirstAsync<{
+      assignment_type: CalendarAssignmentType; template_id: string | null; day_snapshot: string | null;
+      source: CalendarAssignmentSource; updated_at: string;
+    }>('SELECT assignment_type, template_id, day_snapshot, source, updated_at FROM calendar_assignments WHERE date = ?', date);
+    const assignment = assignmentRow ? mapCalendarAssignment({ date, ...assignmentRow }) : null;
     let planId = await readActivePlanId(db);
     let day: PlanDay | undefined;
-    if (planId && (dayId || useNextPlanDay && !sessions.length)) {
+    if (assignment?.source === 'manual') {
+      if (assignment.assignment_type === 'template' && assignment.day_snapshot) {
+        day = assignment.day_snapshot;
+        planId = assignment.template_id ? `calendar:${assignment.template_id}` : undefined;
+      } else {
+        day = undefined;
+        planId = undefined;
+      }
+    } else if (planId && (dayId || useNextPlanDay && !sessions.length)) {
       const [active] = await readPlans(db, planId);
       if (dayId) {
         day = active?.plan.days.find((value) => value.day_id === dayId);
@@ -778,6 +1177,6 @@ export function getDashboardDayWorkouts(date: string, dayId: string | null, useN
         day = active.plan.days[(index + 1) % active.plan.days.length];
       }
     }
-    return { sessions, planned: day && planId ? { planId, day } : null, hasActiveWorkout: Boolean(activeWorkout) };
+    return { sessions, planned: day && planId ? { planId, day } : null, assignment, hasActiveWorkout: Boolean(activeWorkout) };
   });
 }

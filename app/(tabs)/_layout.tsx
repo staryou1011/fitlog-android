@@ -31,6 +31,10 @@ export default function TabsLayout() {
         title: '看板',
         tabBarIcon: tabIcon('calendar-month-outline'),
       }} />
+      <Tabs.Screen name="trends" options={{
+        title: '趋势',
+        tabBarIcon: tabIcon('chart-line'),
+      }} />
       <Tabs.Screen name="exercises" options={{
         title: '动作库',
         tabBarIcon: tabIcon('book-open-variant'),

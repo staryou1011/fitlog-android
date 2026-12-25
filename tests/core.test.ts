@@ -296,6 +296,20 @@ describeSqlite('FitLog SQLite CRUD', () => {
     expect(history).toMatchObject({ bodyweightReps: 12, bodyweightSets: 1, volumeKg: 0, bodyweightPlusVolumeKg: 0 });
   });
 
+  test('marks a cloud upload pending after correcting a historical rest', async () => {
+    const session = await db.startWorkout(DEFAULT_PLAN.plan_id, DEFAULT_PLAN.days[0].day_id);
+    session.ended_at = new Date().toISOString();
+    await db.saveWorkoutSession(session);
+    const exercise = session.exercises[0];
+    const set = exercise.sets.find(({ log }) => log.set_type === '\u5de5\u4f5c\u7ec4')!;
+    await db.saveCloudUpload({
+      session_id: session.session_id, path: 'inbox/workouts/test.json', payload_hash: 'hash', status: 'uploaded',
+      remote_sha: 'remote-sha', attempts: 1, last_error: null, updated_at: new Date().toISOString(),
+    });
+    await db.correctHistoricalRest(session.session_id, exercise.key, set.key, 95);
+    await expect(db.getCloudUpload(session.session_id)).resolves.toMatchObject({ status: 'pending', remote_sha: null });
+  });
+
   test('edits and deletes custom exercises in SQLite and a connected fallback store', async () => {
     const copy = new Map<string, { id: string }>();
     globalThis.__FITLOG_EXERCISE_STORE__ = {

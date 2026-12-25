@@ -17,6 +17,7 @@ import {
 } from '../../src/db/database';
 import { cancelRestNotification, requestRestNotifications, useRestTimer } from '../../src/hooks/useRestTimer';
 import { shareWorkoutLog } from '../../src/services/logExport';
+import { uploadWorkoutLog } from '../../src/services/githubWorkoutUpload';
 import { correctRest, recordRest, startRest } from '../../src/services/restTimer';
 import {
   CARDIO_INTENSITIES, LIFT_MODES, LOAD_BASES, type CardioIntensity, type LoadBasis, type LoadType,
@@ -678,7 +679,7 @@ export default function WorkoutScreen() {
     }
   }
 
-  async function finish(exportLog: boolean) {
+  async function finish(exportLog: boolean, uploadCloud = false) {
     let active = current.current;
     if (!active || finishLock.current) return;
     finishLock.current = true;
@@ -710,6 +711,10 @@ export default function WorkoutScreen() {
         setSession(finished);
         setFailedSave(false);
         active = finished;
+      }
+      if (uploadCloud) {
+        const result = await uploadWorkoutLog(active.session_id);
+        if (result.status === 'conflict') throw new Error('云端已有不同内容，请到历史页确认覆盖');
       }
       if (exportLog) await shareWorkoutLog(active.session_id);
       goBack();
@@ -920,6 +925,8 @@ export default function WorkoutScreen() {
           <Action primary disabled={finishing} onPress={() => void finish(true)}>
             {session.ended_at ? '重新导出 JSON' : '保存并导出 JSON'}
           </Action>
+          {!session.ended_at && <Action icon="cloud-upload-outline" disabled={finishing} onPress={() => void finish(false, true)}>保存并上传云端</Action>}
+          {session.ended_at && <Action icon="cloud-upload-outline" disabled={finishing} onPress={() => void finish(false, true)}>上传云端</Action>}
           <Action disabled={finishing} onPress={() => void finish(false)}>{session.ended_at ? '完成' : '仅保存'}</Action>
         </SheetView>
       )}

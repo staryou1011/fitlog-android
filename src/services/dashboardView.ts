@@ -46,12 +46,15 @@ function fromSession(session: WorkoutSession): DashboardTraining {
 
 type WorkoutContext = Awaited<ReturnType<typeof getDashboardDayWorkouts>>;
 
-export function mergeDashboardTraining(feed: DashboardTraining | null | undefined, { sessions, planned }: WorkoutContext) {
+export function mergeDashboardTraining(feed: DashboardTraining | null | undefined, { sessions, planned, assignment }: WorkoutContext) {
   const session = feed
     ? sessions.find((item) => feed.day_id ? item.day_id === feed.day_id
       : feed.day_type !== '休' && item.day_type === feed.day_type)
     : sessions[0];
-  const training = feed ?? (session ? fromSession(session) : planned ? fromPlan(planned.day) : null);
+  const manual = assignment?.source === 'manual';
+  const training = manual
+    ? (assignment.assignment_type === 'template' && planned ? fromPlan(planned.day) : assignment.assignment_type === 'rest' ? { title: '休息日', day_type: '休', status: 'rest' as const, exercises: [] } : null)
+    : feed ?? (session ? fromSession(session) : planned ? fromPlan(planned.day) : null);
   const status: NonNullable<DashboardTraining['status']> | 'active' = session ? session.ended_at ? 'completed' : 'active'
     : training?.status === 'rest' || training?.day_type === '休' ? 'rest' : training?.status ?? 'planned';
   const actual = session ? fromSession(session).exercises : [];

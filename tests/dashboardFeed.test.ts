@@ -1,14 +1,15 @@
 import { randomUUID } from 'node:crypto';
 import initSqlJs, { type Database, type SqlValue } from 'sql.js';
 import {
-  clearDashboardCache, createWorkoutSession, getDashboardCalendarWorkouts, getDashboardDays, getDashboardDayWorkouts,
-  getDashboardSyncInfo, getWorkoutSession, initializeDatabase, listPlans, saveDashboardFeed, startWorkout,
+  clearDashboardCache, createBlankDay, createWorkoutSession, deleteDayTemplate, getDashboardCalendarWorkouts, getDashboardDays, getDashboardDayWorkouts,
+  getCalendarAssignment, getDashboardSyncInfo, getWorkoutSession, initializeDatabase, listDayTemplates, listPlans,
+  removeCalendarAssignment, saveDashboardFeed, saveDayTemplate, savePlan, setCalendarAssignment, deferCalendarAssignment, startWorkout,
 } from '../src/db/database';
 import { DEFAULT_PLAN } from '../src/data/defaultPlan';
 import { previewEntries } from '../src/data/dashboardPreview';
 import { calendarDates, isDashboardDate, localDateKey, moveDashboardDate, moveDashboardMonth } from '../src/services/dashboardDates';
 import {
-  configureDashboard, dashboardEndpoint, fetchDashboardFeed, importDashboardFeed, parseDashboardFeed,
+  configureDashboard, dashboardEndpoint, fetchDashboardFeed, importDashboardFeed, parseDashboardFeed, readConfiguredGitHubToken,
   refreshDashboardFeed, restoreDashboardPreview,
 } from '../src/services/dashboardFeed';
 import { calendarTraining, macroShares, mergeDashboardTraining, nutritionWithSwaps } from '../src/services/dashboardView';
@@ -117,6 +118,19 @@ describe('dashboard-feed.v1 schema', () => {
     expect(() => parseDashboardFeed(wrap({ ...base, planned_totals: { ...base.planned_totals, protein_g: null } }))).toThrow();
     expect(() => parseDashboardFeed(wrap({ ...base, logged_totals: { kcal: null } }))).toThrow();
     expect(parseDashboardFeed(wrap({ ...base, logged_totals: { ...logged, kcal: null } })).days[date].nutrition?.logged_totals?.kcal).toBeNull();
+  });
+  test('rejects an estimated deficit on an incomplete energy day', () => {
+    const energy = {
+      intake_kcal: 2000, diet_complete: true, baseline_tdee_kcal: 2200, strength_kcal: null,
+      cardio_kcal: null, stairs_up_count: null, stairs_down_count: null, stairs_kcal: null,
+      estimated_tdee_kcal: 2200, estimated_tdee_range_kcal: null, estimated_deficit_kcal: 200,
+      status: 'deficit', morning_weight_kg: null, is_estimated: true, note: null,
+    };
+    const invalid = {
+      ...sample,
+      days: { [date]: { ...sampleDay, energy_balance: { ...energy, diet_complete: false, estimated_deficit_kcal: 120 } } },
+    };
+    expect(() => parseDashboardFeed(JSON.stringify(invalid))).toThrow('diet_complete=false');
   });
 });
 
@@ -243,7 +257,69 @@ describe('SQLite dashboard cache and upgrade', () => {
     const record = await getWorkoutSession(legacyWorkout.session_id);
     expect(record?.exercises[0].sets[0]).toEqual(originalSet);
     expect(readRows('SELECT value FROM app_settings WHERE key = ?', ['unrelated-preference'])).toEqual([{ value: 'retained' }]);
+    expect(readRows('PRAGMA user_version', [])).toEqual([{ user_version: 1 }]);
+    expect(readRows("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('day_templates', 'day_template_exercises', 'calendar_assignments', 'cloud_uploads') ORDER BY name", [])).toEqual([
+      { name: 'calendar_assignments' }, { name: 'cloud_uploads' }, { name: 'day_template_exercises' }, { name: 'day_templates' },
+    ]);
     expect(await getDashboardCalendarWorkouts(date, date)).toMatchObject([{ day_id: legacyWorkout.day_id, ended_at: legacyWorkout.ended_at }]);
+  });
+
+  test('creates day templates and keeps manual calendar assignments above feed/default planning', async () => {
+    const templates = await listDayTemplates();
+    expect(templates.length).toBeGreaterThan(0);
+    const template = templates[0];
+
+    await setCalendarAssignment(date, 'template', template.template_id);
+    expect(await getCalendarAssignment(date)).toMatchObject({
+      assignment_type: 'template', template_id: template.template_id, source: 'manual',
+    });
+    expect(await getDashboardDayWorkouts(date, null, false)).toMatchObject({
+      assignment: { assignment_type: 'template', source: 'manual' },
+      planned: { planId: `calendar:${template.template_id}` },
+    });
+    await expect(startWorkout(`calendar:${template.template_id}`, template.day.day_id)).rejects.toThrow('需要训练日期');
+
+    await setCalendarAssignment(date, 'rest');
+    expect(await getDashboardDayWorkouts(date, null, false)).toMatchObject({
+      assignment: { assignment_type: 'rest', source: 'manual' }, planned: null,
+    });
+
+    await setCalendarAssignment(date, 'template', template.template_id);
+    await deferCalendarAssignment(date, previous);
+    expect(await getCalendarAssignment(date)).toMatchObject({ assignment_type: 'clear', source: 'manual' });
+    expect(await getCalendarAssignment(previous)).toMatchObject({
+      assignment_type: 'template', template_id: template.template_id, source: 'manual',
+    });
+    await setCalendarAssignment(date, 'clear', null, 'default');
+    await setCalendarAssignment(previous, 'clear', null, 'default');
+    await setCalendarAssignment(date, 'template', template.template_id);
+    await removeCalendarAssignment(date);
+    expect(await getCalendarAssignment(date)).toBeNull();
+    await deferCalendarAssignment(date, previous, { template_id: null, day_snapshot: DEFAULT_PLAN.days[0] });
+    expect(await getCalendarAssignment(previous)).toMatchObject({
+      assignment_type: 'template', template_id: expect.stringContaining('deferred:'),
+      day_snapshot: expect.objectContaining({ day_id: expect.stringContaining(previous) }),
+    });
+    await removeCalendarAssignment(previous);
+    await removeCalendarAssignment(date);
+  });
+
+  test('keeps edited and deleted templates stable across reseeding and excludes free days', async () => {
+    const initial = (await listDayTemplates()).find((item) => item.is_builtin)!;
+    await saveDayTemplate({ ...initial, name: '用户编辑后的模板' });
+    await savePlan(DEFAULT_PLAN);
+    expect((await listDayTemplates()).find((item) => item.template_id === initial.template_id)?.name)
+      .toBe('用户编辑后的模板');
+
+    const custom = { ...initial, template_id: 'custom:deleted-template', name: '待删除模板', is_builtin: false };
+    await saveDayTemplate(custom);
+    await deleteDayTemplate(custom.template_id);
+    await savePlan(DEFAULT_PLAN);
+    expect((await listDayTemplates()).some((item) => item.template_id === custom.template_id)).toBe(false);
+
+    const free = await createBlankDay('自由训练', '休', 1);
+    await savePlan(DEFAULT_PLAN);
+    expect((await listDayTemplates()).some((item) => item.template_id.includes(free.planId))).toBe(false);
   });
 
   test('upserts by date, preserves dates outside payloads, and isolates cache clearing from workouts', async () => {
@@ -307,5 +383,13 @@ describe('SQLite dashboard cache and upgrade', () => {
     expect(await getDashboardSyncInfo()).toMatchObject({ coachNote: sample.coach_note, period: null });
     await saveDashboardFeed({ ...sample, coach_note: null, days: {} }, {});
     expect(await getDashboardSyncInfo()).toMatchObject({ coachNote: null });
+  });
+
+  test('does not reuse a non-GitHub credential for GitHub uploads', async () => {
+    const token = randomUUID();
+    await configureDashboard(source, token);
+    await expect(readConfiguredGitHubToken()).resolves.toBeNull();
+    await configureDashboard({ mode: 'github', repo: 'owner/repo', branch: 'main', path: 'dashboard-feed.json', url: '', autoSync: true }, token);
+    await expect(readConfiguredGitHubToken()).resolves.toBe(token);
   });
 });

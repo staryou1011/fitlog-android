@@ -5,10 +5,11 @@ import { ActivityIndicator, ScrollView, StyleSheet, Text, TextInput, View } from
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Action, Badge, colors, confirmDelete, errorMessage, ui } from '../../src/theme/theme';
 import {
-  correctHistoricalRest, deleteWorkoutSession, getWorkoutSession, listWorkoutHistory,
-  summarizeHistory, type SessionSummary, type WorkoutSession,
+  correctHistoricalRest, deleteWorkoutSession, getWorkoutSession, listCloudUploads, listWorkoutHistory,
+  getCloudUpload, summarizeHistory, type SessionSummary, type WorkoutSession,
 } from '../../src/db/database';
 import { shareWorkoutLog } from '../../src/services/logExport';
+import { uploadWorkoutLog } from '../../src/services/githubWorkoutUpload';
 import type { LoadType, PlanSetTemplate } from '../../src/types/workout';
 
 function signed(value: number) {
@@ -54,6 +55,8 @@ export default function HistoryScreen() {
   const [sharing, setSharing] = useState(false);
   const [saving, setSaving] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const [uploading, setUploading] = useState('');
+  const [uploadStates, setUploadStates] = useState<Record<string, Awaited<ReturnType<typeof getCloudUpload>>>>({});
   const [query, setQuery] = useState('');
   const [range, setRange] = useState<'all' | '7d' | 'month'>('all');
   const [edit, setEdit] = useState<{ exerciseKey: string; setKey: string; text: string } | null>(null);
@@ -66,8 +69,8 @@ export default function HistoryScreen() {
   useFocusEffect(useCallback(() => {
     setLoading(true);
     let live = true;
-    void listWorkoutHistory().then(
-      (data) => { if (live) setHistory(data); },
+    void Promise.all([listWorkoutHistory(), listCloudUploads()]).then(
+      ([data, uploads]) => { if (live) { setHistory(data); setUploadStates(Object.fromEntries(uploads.map((item) => [item.session_id, item]))); } },
       (reason) => { if (live) setError(errorMessage(reason)); },
     ).finally(() => { if (live) setLoading(false); });
     return () => { live = false; };
@@ -115,6 +118,24 @@ export default function HistoryScreen() {
     }
   }
 
+  async function upload(id: string, forceOverwrite = false) {
+    setError('');
+    setUploading(id);
+    try {
+      await uploadWorkoutLog(id, { forceOverwrite });
+      const state = await getCloudUpload(id);
+      setUploadStates((current) => ({ ...current, [id]: state }));
+    } catch (reason) {
+      const state = await getCloudUpload(id);
+      setUploadStates((current) => ({ ...current, [id]: state }));
+      setError(errorMessage(reason));
+    } finally { setUploading(''); }
+  }
+
+  function confirmOverwrite(id: string) {
+    confirmDelete('确认覆盖云端副本', '远端文件内容与本机记录不同。确认使用本机最新记录覆盖云端副本？', () => void upload(id, true), '覆盖');
+  }
+
   async function saveRest() {
     if (!session || !edit) return;
     const time = Number(edit.text.trim());
@@ -126,6 +147,8 @@ export default function HistoryScreen() {
     setError('');
     try {
       const updated = await correctHistoricalRest(session.session_id, edit.exerciseKey, edit.setKey, time);
+      const state = await getCloudUpload(session.session_id);
+      setUploadStates((current) => ({ ...current, [session.session_id]: state }));
       if (selected.current === session.session_id) {
         setSession(updated);
         setEdit(null);
@@ -211,6 +234,7 @@ export default function HistoryScreen() {
         {!loading && history.length > 0 && filteredHistory.length === 0 && <View style={ui.card}><Text style={ui.muted}>没有匹配的训练记录。</Text></View>}
         {filteredHistory.map((item) => {
           const active = expanded === item.session_id;
+          const cloudState = uploadStates[item.session_id];
           const [year, month, day] = item.date.split('-');
           const minutes = Math.max(0, Math.round((Date.parse(item.ended_at ?? item.started_at) - Date.parse(item.started_at)) / 60000));
           return (
@@ -244,9 +268,13 @@ export default function HistoryScreen() {
                   onPress={() => void openSession(active ? '' : item.session_id)}>{active ? '收起详情' : '查看详情'}</Action>
                 <Action icon="share-variant-outline" disabled={sharing || saving || deleting}
                   onPress={() => void share(item.session_id)}>导出 JSON</Action>
+                {cloudState?.status === 'uploaded' && <Badge tone="accent" icon="cloud-check">已上传云端</Badge>}
+                {cloudState?.status === 'conflict' && <Action danger icon="cloud-alert" disabled={Boolean(uploading)} onPress={() => confirmOverwrite(item.session_id)}>确认覆盖云端</Action>}
+                {cloudState?.status !== 'uploaded' && cloudState?.status !== 'conflict' && <Action icon="cloud-upload-outline" disabled={Boolean(uploading)} onPress={() => void upload(item.session_id)}>{uploading === item.session_id ? '正在上传…' : '上传到云端'}</Action>}
                 {(!active || !session) && <Action danger icon="trash-can-outline" disabled={sharing || saving || deleting}
                   onPress={() => discard(item)}>删除记录</Action>}
               </View>
+              {cloudState && cloudState.status !== 'uploaded' && cloudState.status !== 'conflict' && <Text style={ui.warning} numberOfLines={2}>{cloudState.status === 'pending' ? '待上传：' + (cloudState.last_error ?? '') : '上传失败：' + (cloudState.last_error ?? '')}</Text>}
               {active && !session && !error && <ActivityIndicator color={colors.accent} />}
               {active && session?.session_id === item.session_id && (
                 <>

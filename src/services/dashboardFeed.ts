@@ -10,6 +10,15 @@ export { parseDashboardFeed } from './dashboardFeedSchema';
 const credentialKey = 'dashboard-feed-credential-v1';
 const githubContents = /^\/repos\/[^/]+\/[^/]+\/contents\/.+/;
 
+function isGithubContentsEndpoint(value: string) {
+  try {
+    const endpoint = new URL(value);
+    return endpoint.origin === 'https://api.github.com' && githubContents.test(endpoint.pathname);
+  } catch {
+    return false;
+  }
+}
+
 function isLanHost(host: string) {
   const octets = host.split('.').map(Number);
   const [first, second] = octets;
@@ -147,6 +156,16 @@ async function readCredential(): Promise<StoredCredential | null> {
   const secureStore = await import('expo-secure-store');
   const value = await secureStore.getItemAsync(credentialKey);
   return value ? JSON.parse(value) as StoredCredential : null;
+}
+
+export async function readDashboardToken(endpoint: URL): Promise<string | null> {
+  const credential = await readCredential();
+  return credential?.endpoint === endpoint.href ? credential.token : null;
+}
+
+export async function readConfiguredGitHubToken(): Promise<string | null> {
+  const credential = await readCredential();
+  return credential && isGithubContentsEndpoint(credential.endpoint) ? credential.token : null;
 }
 
 async function writeCredential(value: StoredCredential | null) {

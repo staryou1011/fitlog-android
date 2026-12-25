@@ -20,7 +20,7 @@ export function SyncTime() {
   const time = info?.lastSyncedAt ? new Date(info.lastSyncedAt).toLocaleString('zh-CN', {
     month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false,
   }) : null;
-  return <Badge icon="clock-outline">{time ? `上次同步 ${time}` : '尚未联网同步'}</Badge>;
+  return <Badge icon="clock-outline" numberOfLines={1}>{time ? `上次同步 ${time}` : '尚未联网同步'}</Badge>;
 }
 
 export function SyncRefresh({ compact = false }: { compact?: boolean }) {

@@ -67,10 +67,10 @@ const actualSet = shape({
   stability: nullable(boolean), note: nullable(string),
 });
 const actualTraining = shape({
-  has_workout: boolean, session_label: nullable(string), duration_min: numberOrNull,
+  has_workout: boolean, session_id: nullable(nonempty), session_label: nullable(string), duration_min: numberOrNull,
   total_volume_kg: numberOrNull, working_sets_count: numberOrNull, warmup_sets_count: numberOrNull,
   avg_rir: numberOrNull, last_set_rir: numberOrNull,
-  exercises: list(shape({ name: nonempty, load_type: actualLoadType, working_sets: integer, warmup_sets: integer,
+  exercises: list(shape({ exercise_id: nullable(nonempty), name: nonempty, grip: nullable(string), load_basis: nullable(string), load_type: actualLoadType, working_sets: integer, warmup_sets: integer,
     total_reps: numberOrNull, volume_kg: numberOrNull, note: nullable(string), sets: list(actualSet) })),
   cardio: list(shape({ activity: nonempty, duration_min: number, intensity: nonempty,
     device_active_kcal: numberOrNull, note: nullable(string) })),
@@ -124,7 +124,7 @@ export function validateDashboardFeed(value: unknown): DashboardFeed {
   const feed = record(value, 'feed');
   if (feed.schema_version !== 'dashboard-feed.v1') throw new Error('面板版本不受支持，需要 dashboard-feed.v1');
   const revision = feed.feed_revision === undefined ? 1 : feed.feed_revision;
-  if (revision !== 1 && revision !== 2) throw new Error('面板 feed_revision 暂不受支持');
+  if (revision !== 1 && revision !== 2 && revision !== 3) throw new Error('面板 feed_revision 暂不受支持');
   shape({
     feed_id: nonempty, generated_at: timestamp, timezone: optional(nonempty), coach_note: nullable(string),
     period_summary: nullable(shape({ label: nonempty, target_kcal: number, estimated_deficit_text: optional(string),
@@ -138,10 +138,17 @@ export function validateDashboardFeed(value: unknown): DashboardFeed {
     const path = `days.${key}`;
     if (record(entry, path).date !== key) invalid(`${path}.date`, '与键一致的日期');
     day(entry, path);
+    const balance = (entry as Record<string, unknown>).energy_balance;
+    if (balance && typeof balance === 'object' && !Array.isArray(balance)) {
+      const energy = balance as Record<string, unknown>;
+      if (energy.diet_complete === false && energy.estimated_deficit_kcal !== null) {
+        invalid(`${path}.energy_balance.estimated_deficit_kcal`, 'diet_complete=false 时必须为 null');
+      }
+    }
   }
-  if (revision === 2) {
+  if (revision === 2 || revision === 3) {
     shape({
-      feed_revision: (value, path) => { if (value !== 2) invalid(path, '2'); },
+      feed_revision: (value, path) => { if (value !== revision) invalid(path, String(revision)); },
       energy_profile: shape({ bmr_kcal: number, sedentary_baseline_kcal: number,
         sedentary_range_kcal: pair(number), strength_session_default_kcal: number, stairs_floor_level: number,
         stairs_up_kcal: number, stairs_down_kcal: number, stairs_roundtrip_kcal: number,
@@ -160,6 +167,28 @@ export function validateDashboardFeed(value: unknown): DashboardFeed {
         morning_weight_series: list(shape({ date: dashboardDate, weight_kg: numberOrNull })),
         is_estimated: boolean, note: nullable(string) }),
     })(feed, 'feed');
+  }
+  if (revision === 3) {
+    shape({
+      history_series: shape({
+        weight: list(shape({ date: dashboardDate, weight_kg: numberOrNull })),
+        energy: list(shape({ date: dashboardDate, intake_kcal: numberOrNull,
+          estimated_tdee_kcal: numberOrNull, estimated_deficit_kcal: signedNumberOrNull, diet_complete: boolean })),
+      }),
+      exercise_trends: list(shape({
+        exercise_id: nonempty, name: nonempty, grip: nullable(string), load_type: actualLoadType,
+        points: list(shape({ date: dashboardDate, session_id: nullable(nonempty),
+          representative_weight_kg: numberOrNull, average_working_weight_kg: numberOrNull,
+          extra_load_kg: numberOrNull, total_reps: numberOrNull, working_sets: numberOrNull,
+          volume_kg: numberOrNull, max_reps: numberOrNull, source: nonempty })),
+      })),
+    })(feed, 'feed');
+    const history = feed.history_series as { energy: Array<{ diet_complete: boolean; estimated_deficit_kcal: number | null }> };
+    history.energy.forEach((point, index) => {
+      if (!point.diet_complete && point.estimated_deficit_kcal !== null) {
+        invalid(`feed.history_series.energy[${index}].estimated_deficit_kcal`, 'diet_complete=false 时必须为 null');
+      }
+    });
   }
   return value as DashboardFeed;
 }

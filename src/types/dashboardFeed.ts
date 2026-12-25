@@ -98,7 +98,10 @@ export interface ActualSet {
 }
 
 export interface ActualExercise {
+  exercise_id?: string | null;
   name: string;
+  grip?: string | null;
+  load_basis?: string | null;
   load_type: ActualLoadType;
   working_sets: number;
   warmup_sets: number;
@@ -118,6 +121,7 @@ export interface ActualCardio {
 
 export interface ActualTraining {
   has_workout: boolean;
+  session_id?: string | null;
   session_label?: string | null;
   duration_min: number | null;
   total_volume_kg: number | null;
@@ -186,6 +190,47 @@ export interface PeriodEnergySummary {
   note?: string | null;
 }
 
+export interface HistoryWeightPoint {
+  date: string;
+  weight_kg: number | null;
+}
+
+export interface HistoryEnergyPoint {
+  date: string;
+  intake_kcal: number | null;
+  estimated_tdee_kcal: number | null;
+  estimated_deficit_kcal: number | null;
+  diet_complete: boolean;
+}
+
+export interface DashboardHistorySeries {
+  weight: HistoryWeightPoint[];
+  energy: HistoryEnergyPoint[];
+}
+
+export type ExerciseTrendSource = 'workbook' | 'local' | 'merged' | string;
+
+export interface ExerciseTrendPoint {
+  date: string;
+  session_id: string | null;
+  representative_weight_kg: number | null;
+  average_working_weight_kg: number | null;
+  extra_load_kg: number | null;
+  total_reps: number | null;
+  working_sets: number | null;
+  volume_kg: number | null;
+  max_reps: number | null;
+  source: ExerciseTrendSource;
+}
+
+export interface ExerciseTrendSeries {
+  exercise_id: string;
+  name: string;
+  grip: string | null;
+  load_type: ActualLoadType;
+  points: ExerciseTrendPoint[];
+}
+
 export interface DailyDashboardEntry {
   date: string;
   training?: DashboardTraining | null;
@@ -224,7 +269,16 @@ export interface DashboardFeedV2 extends DashboardFeedV1 {
   period_energy_summary: PeriodEnergySummary;
 }
 
-export type DashboardFeed = DashboardFeedV1 | DashboardFeedV2;
+export interface DashboardFeedV3 extends DashboardFeedV1 {
+  feed_revision: 3;
+  energy_profile: EnergyProfile;
+  training_progress: TrainingProgress;
+  period_energy_summary: PeriodEnergySummary;
+  history_series: DashboardHistorySeries;
+  exercise_trends: ExerciseTrendSeries[];
+}
+
+export type DashboardFeed = DashboardFeedV1 | DashboardFeedV2 | DashboardFeedV3;
 
 export interface DashboardSource {
   mode: 'url' | 'github';
@@ -246,4 +300,6 @@ export interface DashboardSyncState {
   energyProfile?: EnergyProfile | null;
   trainingProgress?: TrainingProgress | null;
   periodEnergySummary?: PeriodEnergySummary | null;
+  historySeries?: DashboardHistorySeries | null;
+  exerciseTrends?: ExerciseTrendSeries[] | null;
 }

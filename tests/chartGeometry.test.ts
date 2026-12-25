@@ -1,4 +1,4 @@
-import { barLayout, lineGeometry, nonNegativeTotal, safeChartSize, sanitizeValues, trackPercentages } from '../src/services/chartGeometry';
+import { barLayout, chartTickValues, lineGeometry, nonNegativeTotal, safeChartSize, sanitizeValues, trackPercentages } from '../src/services/chartGeometry';
 
 describe('chart geometry sanitization', () => {
   test('cleans NaN and Infinity as null while preserving finite negatives for lines', () => {
@@ -24,6 +24,36 @@ describe('chart geometry sanitization', () => {
     const isolated = lineGeometry([1, null, 3]);
     expect(isolated.path).toBe('');
     expect(isolated.isolated).toEqual([0, 2]);
+  });
+
+  test('supports a shared scale for two lines with different value ranges', () => {
+    const combined = lineGeometry([100, 200, 1000, 1200], 320, 120, 10, 56, 14);
+    const first = lineGeometry([100, 200], 320, 120, 10, 56, 14, { min: combined.min, max: combined.max });
+    const second = lineGeometry([1000, 1200], 320, 120, 10, 56, 14, { min: combined.min, max: combined.max });
+    expect(first.points[0]!.y).toBeGreaterThan(second.points[0]!.y);
+    expect(first.min).toBe(combined.min);
+    expect(second.max).toBe(combined.max);
+  });
+
+  test('keeps a one-day bar scale anchored to zero with five spread ticks', () => {
+    const min = Math.min(0, ...[2286]);
+    const max = Math.max(0, ...[2286]);
+    expect(min).toBe(0);
+    expect(max).toBe(2286);
+    const ticks = chartTickValues([min, max], 5);
+    expect(ticks).toHaveLength(5);
+    expect(ticks[0]).toBe(2286);
+    expect(ticks.at(-1)).toBe(0);
+  });
+
+  test('provides visible geometry for a single dual-line point', () => {
+    const shared = lineGeometry([2286, 2400], 320, 132, 14, 56, 14);
+    const first = lineGeometry([2286], 320, 132, 14, 56, 14, { min: shared.min, max: shared.max });
+    const second = lineGeometry([2400], 320, 132, 14, 56, 14, { min: shared.min, max: shared.max });
+    expect(first.path).toBe('');
+    expect(second.path).toBe('');
+    expect(first.points[0]).toMatchObject({ x: 160, value: 2286 });
+    expect(second.points[0]).toMatchObject({ x: 160, value: 2400 });
   });
 
   test('clamps dimensions, widths, negative bar values and zero totals', () => {

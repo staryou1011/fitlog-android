@@ -7,9 +7,9 @@ import { createPlan, savePlan } from '../db/database';
 import { parseTargetReps, parseWorkoutPlan, planName } from '../services/planImport';
 import { Action, Badge, colors, confirmDelete, errorMessage, ui } from '../theme/theme';
 import type { ExerciseDefinition } from '../types/exercise';
-import { DAY_TYPES, type DayType, type PlanDay, type PlanExercise, type PlanSetTemplate, type WorkoutPlanV1 } from '../types/workout';
+import { DAY_TYPES, GRIP_TYPES, type DayType, type GripType, type LoadType, type PlanDay, type PlanExercise, type PlanSetTemplate, type WorkoutPlanV1 } from '../types/workout';
 
-type Field = 'work' | 'warmup' | 'reps' | 'weight' | 'rest';
+type Field = 'work' | 'warmup' | 'reps' | 'weight' | 'rest' | 'loadType' | 'grip';
 type DraftExercise = { key: string; exercise: PlanExercise; edits: Partial<Record<Field, string>> };
 type DraftDay = Omit<PlanDay, 'exercises'> & { exercises: DraftExercise[] };
 const types: Record<DayType, string> = { 推: '推日', 拉: '拉日', 腿: '腿日', 休: '休息日', 全身: '全身', 上肢: '上肢', 下肢: '下肢', 有氧: '有氧' };
@@ -51,6 +51,9 @@ function serializeExercise({ exercise, edits }: DraftExercise, index: number): P
     throw new Error('目标重量请输入非负数字');
   }
   const rest = edits.rest === undefined ? exercise.recommended_rest_sec : wholeNumber(edits.rest, '推荐休息', 0, 3600);
+  const loadType = (edits.loadType ?? exercise.load_type ?? 'weighted') as LoadType;
+  const grip = (edits.grip ?? exercise.grip) as GripType;
+  const loadBasis: PlanExercise['load_basis'] = loadType === 'bodyweight' ? '\u81ea\u91cd' : loadType === 'bodyweight_plus' ? '\u5916\u52a0\u8d1f\u91cd' : exercise.load_basis;
 
   function sets(base: PlanSetTemplate[], count: number, applyTargets: boolean) {
     const maxIndex = base.reduce((maximum, set) => Math.max(maximum, set.set_index), 0);
@@ -73,7 +76,7 @@ function serializeExercise({ exercise, edits }: DraftExercise, index: number): P
   }
 
   return {
-    ...exercise, order: index + 1, recommended_rest_sec: rest,
+    ...exercise, order: index + 1, recommended_rest_sec: rest, load_type: loadType, load_basis: loadBasis, grip,
     ...(edits.rest !== undefined ? { recommended_rest_range_sec: null } : {}),
     warmup_sets: sets(exercise.warmup_sets, warmup, false),
     working_sets: sets(exercise.working_sets, work, true),
@@ -115,6 +118,14 @@ function ExerciseFields({ item, onEdit }: { item: DraftExercise; onEdit: (field:
       </View>
       <Input label="推荐休息秒数" value={edits.rest ?? String(exercise.recommended_rest_sec)} keyboard="number-pad"
         change={(value) => onEdit('rest', value)} />
+      <Text style={ui.label}>负重模式</Text>
+      <View style={ui.wrap}>
+        {([['weighted', '负重'], ['bodyweight', '自重'], ['bodyweight_plus', '自重+']] as const).map(([value, label]) => <Action pill key={value} selected={(edits.loadType ?? exercise.load_type ?? 'weighted') === value} onPress={() => onEdit('loadType', value)}>{label}</Action>)}
+      </View>
+      <Text style={ui.label}>握法 / 握距</Text>
+      <View style={ui.wrap}>
+        {GRIP_TYPES.map((grip) => <Action pill key={grip} selected={(edits.grip ?? exercise.grip) === grip} onPress={() => onEdit('grip', grip)}>{grip}</Action>)}
+      </View>
       <View style={ui.wrap}>
         {[90, 120, 180].map((sec) => <Action pill key={sec} selected={Number(edits.rest ?? exercise.recommended_rest_sec) === sec}
           onPress={() => onEdit('rest', String(sec))}>{sec}s</Action>)}
@@ -123,8 +134,9 @@ function ExerciseFields({ item, onEdit }: { item: DraftExercise; onEdit: (field:
   );
 }
 
-export function PlanEditorModal({ existing, onClose, onSaved, isActive }: {
-  existing?: WorkoutPlanV1; isActive: boolean; onClose: () => void; onSaved: () => Promise<void>;
+export function PlanEditorModal({ existing, onClose, onSaved, isActive, persistPlan = true, singleDayTemplate = false }: {
+  existing?: WorkoutPlanV1; isActive: boolean; onClose: () => void; onSaved: (plan?: WorkoutPlanV1) => Promise<void>;
+  persistPlan?: boolean; singleDayTemplate?: boolean;
 }) {
   const initialRound = String(existing?.round ?? existing?.days[0]?.round ?? 1);
   const [name, setName] = useState(existing ? planName(existing) : '');
@@ -208,9 +220,9 @@ export function PlanEditorModal({ existing, onClose, onSaved, isActive }: {
         }),
       };
       const validated = parseWorkoutPlan(JSON.stringify(plan));
-      await (persisted.current ? savePlan : createPlan)(validated, activate);
+      if (persistPlan) await (persisted.current ? savePlan : createPlan)(validated, activate);
       persisted.current = true;
-      await onSaved();
+      await onSaved(validated);
       onClose();
     } catch (reason) {
       setError(errorMessage(reason));
@@ -231,12 +243,14 @@ export function PlanEditorModal({ existing, onClose, onSaved, isActive }: {
           </View>
           <ScrollView contentContainerStyle={ui.content} keyboardShouldPersistTaps="handled">
             <View style={ui.card}>
-              <Text style={ui.subtitle}>计划信息</Text>
-              <Input label="计划名称" value={name} change={setName} placeholder="例如 夏季力量训练" />
-              <Input label="轮次" value={round} change={setRound} keyboard="number-pad" />
-              <Input label="备注（选填）" value={note} change={setNote} multiline />
+              {singleDayTemplate ? <Input label="日计划名称" value={name} change={setName} placeholder="例如 推日·正常握" /> : <>
+                <Text style={ui.subtitle}>计划信息</Text>
+                <Input label="计划名称" value={name} change={setName} placeholder="例如 夏季力量训练" />
+                <Input label="轮次" value={round} change={setRound} keyboard="number-pad" />
+                <Input label="备注（选填）" value={note} change={setNote} multiline />
+              </>}
             </View>
-            {!existing && <View style={ui.card}>
+            {!existing && !singleDayTemplate && <View style={ui.card}>
               <Text style={ui.subtitle}>训练日模板</Text>
               <View style={ui.wrap}>
                 <Action icon="file-outline" onPress={() => applyTemplate(false)}>空白</Action>
@@ -249,10 +263,10 @@ export function PlanEditorModal({ existing, onClose, onSaved, isActive }: {
                 <View style={ui.row}>
                   <Badge tone="accent">第 {index + 1} 天</Badge>
                   <View style={ui.fill} />
-                  <Action danger icon="trash-can-outline" label={`删除训练日 ${day.title}`} onPress={() => confirmDelete(
+                  {!singleDayTemplate && <Action danger icon="trash-can-outline" label={`删除训练日 ${day.title}`} onPress={() => confirmDelete(
                     '删除训练日', `移除「${day.title}」及其所有动作？保存计划后生效。`,
                     () => setDays((items) => items.filter(({ day_id }) => day_id !== day.day_id)),
-                  )} />
+                  )} />}
                 </View>
                 <Input label="训练日名称" value={day.title} change={(title) => editDay(day.day_id, (item) => ({ ...item, title }))} />
                 <View style={ui.wrap}>
@@ -291,15 +305,15 @@ export function PlanEditorModal({ existing, onClose, onSaved, isActive }: {
                 <Action icon="plus" onPress={() => setAddingTo(day.day_id)}>从动作库添加动作</Action>
               </View>
             ))}
-            <Action icon="plus" onPress={() => setDays((current) => [...current, newDay()])}>新增训练日</Action>
+            {!singleDayTemplate && <Action icon="plus" onPress={() => setDays((current) => [...current, newDay()])}>新增训练日</Action>}
           </ScrollView>
           <View style={styles.footer}>
             {!!error && <Text style={ui.warning} accessibilityLiveRegion="polite">{error}</Text>}
-            <View style={ui.row}>
+            {!singleDayTemplate && <View style={ui.row}>
               <Text style={[ui.text, ui.fill]}>{isActive ? '当前计划' : '保存后设为当前计划'}</Text>
               <Switch accessibilityLabel="保存后设为当前计划" value={activate} onValueChange={setActivate}
                 disabled={saving || isActive} trackColor={{ true: colors.accent, false: colors.highlight }} />
-            </View>
+            </View>}
             <Action primary icon="check" disabled={saving} onPress={() => void submit()}>{saving ? '正在保存…' : '保存计划'}</Action>
           </View>
           <ExercisePickerModal visible={addingTo !== null} onClose={() => setAddingTo(null)} onSelect={add} />
