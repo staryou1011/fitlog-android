@@ -3,9 +3,9 @@ import { useFocusEffect } from 'expo-router';
 import MaterialCommunityIcons from '@expo/vector-icons/MaterialCommunityIcons';
 import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { BarChart, DualLine, SparkLine } from './FitLogCharts';
+import { BarChart, DualLegend, DualLine, SparkLine } from './FitLogCharts';
 import { localDateKey } from '../services/dashboardDates';
-import { exerciseTrendKey, getTrendSnapshot, representativeValue, type TrendRange, type TrendSnapshot } from '../services/trends';
+import { exerciseTrendKey, getTrendSnapshot, latestDeficitSummary, representativeValue, type TrendRange, type TrendSnapshot } from '../services/trends';
 import { Badge, colors, ui } from '../theme/theme';
 import { useDashboardFeed } from '../hooks/useDashboardFeed';
 
@@ -54,7 +54,20 @@ export default function TrendsBoard() {
       {error && <Text style={ui.warning}>{error}</Text>}
       {!snapshot ? <ActivityIndicator color={colors.accent} /> : <>
         <Card><Text style={ui.heading}>体重变化</Text><Text style={ui.muted}>晨重缺失日期保持断点，不连假线。</Text>{snapshot.weight.some((point) => point.value !== null) ? <SparkLine values={snapshot.weight.map((point) => point.value)} dates={weightDates} unit="kg" label="晨重趋势" legend="晨重" color={colors.info} /> : <Empty>当前范围没有晨重记录</Empty>}</Card>
-        <Card><Text style={ui.heading}>能量时序</Text><Text style={ui.muted}>摄入与公式估算消耗分线展示，未完成日不画赤字。</Text>{snapshot.energy.some((point) => point.intake !== null || point.tdee !== null) ? <><DualLine first={snapshot.energy.map((point) => point.intake)} second={snapshot.energy.map((point) => point.tdee)} dates={energyDates} unit="kcal" label="热量摄入与公式估算消耗" firstLegend="摄入" secondLegend="公式估算消耗" /><BarChart values={energyValues} dates={energyDates} unit="kcal" label="每日估算赤字与盈余" colorsByBar={energyValues.map((value) => (value ?? 0) >= 0 ? colors.accent : colors.warning)} /></> : <Empty>当前范围没有能量记录</Empty>}</Card>
+        <Card>
+          <Text style={ui.heading}>能量时序</Text>
+          <Text style={ui.muted}>摄入与公式估算消耗分线展示，未完成日不画赤字。</Text>
+          {snapshot.energy.some((point) => point.intake !== null || point.tdee !== null || point.deficit !== null) ? <>
+            <DualLine first={snapshot.energy.map((point) => point.intake)} second={snapshot.energy.map((point) => point.tdee)}
+              dates={energyDates} unit="kcal" label="热量摄入与公式估算消耗" firstLegend="摄入" secondLegend="公式估算消耗" />
+            <View>
+              <DualLegend firstColor={colors.emerald} secondColor={colors.warning}
+                firstLegend="估算赤字 (kcal)" secondLegend="估算盈余 (kcal)" summary={latestDeficitSummary(snapshot.energy)} />
+              <BarChart values={energyValues} dates={energyDates} unit="kcal" label="每日估算赤字与盈余"
+                colorsByBar={energyValues.map((value) => (value ?? 0) >= 0 ? colors.emerald : colors.warning)} />
+            </View>
+          </> : <Empty>当前范围没有能量记录</Empty>}
+        </Card>
         <Card><Text style={ui.heading}>动作训练趋势</Text><Text style={ui.muted}>动作按 exercise_id 与握法区分，负重看最高工作组，自重看单组最高次数，自重+看最高附加负重。</Text>{snapshot.exercises.length ? <><ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.exerciseRow}>{snapshot.exercises.map((series) => { const key = exerciseTrendKey(series); const gripLabel = series.grip && series.grip !== '不适用' ? ` · ${series.grip}` : ''; return <Pressable key={key} onPress={() => setSelectedExercise(key)} style={[styles.exercisePill, key === exerciseTrendKey(selected ?? series) && styles.exerciseSelected]}><Text style={styles.exerciseText} numberOfLines={1}>{series.name}{gripLabel}</Text></Pressable>; })}</ScrollView>{selected && <><Text style={ui.subtitle}>{selected.name}{selected.grip && selected.grip !== '不适用' ? ` · ${selected.grip}` : ''}</Text><SparkLine values={exerciseValues} dates={exerciseDates} unit={selected.load_type === 'bodyweight' ? '次' : 'kg'} label={`${selected.name}训练趋势`} legend={selected.load_type === 'bodyweight' ? '单组最高次数' : selected.load_type === 'bodyweight_plus' ? '最高附加负重' : '最高工作组重量'} color={colors.accent} /><View style={styles.summary}>
           {selected.load_type === 'weighted' && <><Text style={ui.label}>最高工作组重 {Math.max(0, ...selected.points.map((point) => point.representative_weight_kg ?? 0))} kg</Text><Text style={ui.label}>平均工作组重 {averageWorkingWeight.toFixed(1)} kg</Text><Text style={ui.label}>总容量 {Math.round(selected.points.reduce((sum, point) => sum + (point.volume_kg ?? 0), 0))} kg</Text></>}
           {selected.load_type === 'bodyweight_plus' && <><Text style={ui.label}>最高附加负重 {Math.max(0, ...selected.points.map((point) => point.extra_load_kg ?? 0))} kg</Text><Text style={ui.label}>外加负重容量 {Math.round(selected.points.reduce((sum, point) => sum + (point.volume_kg ?? 0), 0))} kg</Text><Text style={ui.label}>总次数 {selected.points.reduce((sum, point) => sum + (point.total_reps ?? 0), 0)}</Text></>}

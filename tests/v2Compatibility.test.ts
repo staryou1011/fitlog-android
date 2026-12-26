@@ -1,8 +1,8 @@
 import { buildWorkoutLog } from '../src/services/logExport';
 import { createWorkoutSession } from '../src/db/database';
-import { validateDashboardFeed } from '../src/services/dashboardFeedSchema';
+import { parseDashboardFeed, validateDashboardFeed } from '../src/services/dashboardFeedSchema';
 import { DEFAULT_PLAN } from '../src/data/defaultPlan';
-import type { DashboardFeedV2, DashboardFeedV3 } from '../src/types/dashboardFeed';
+import type { ActualCardio, DashboardFeedV2, DashboardFeedV3 } from '../src/types/dashboardFeed';
 import type { LoadType } from '../src/types/workout';
 
 function v2Feed(): DashboardFeedV2 {
@@ -104,6 +104,47 @@ describe('dashboard-feed revision 2 and 3 compatibility', () => {
     expect(entry.actual_nutrition?.totals).toEqual({ kcal: null, protein_g: null, carbs_g: null, fat_g: null });
     expect(entry.actual_training?.exercises[0].sets.map((set) => set.stability)).toEqual([true, false, null]);
     expect(entry.actual_training?.exercises[0].sets[0].reps).toBeNull();
+  });
+});
+
+describe('dashboard cardio compatibility', () => {
+  function withCardio(...cardio: ActualCardio[]) {
+    const feed = v2Feed();
+    feed.days['2026-12-25'].actual_training!.cardio = cardio;
+    return feed;
+  }
+
+  test.each([
+    { input: { device_active_kcal: 210.5 }, expected: 210.5 },
+    { input: { active_kcal: 413.7 }, expected: 413.7 },
+    { input: { device_active_kcal: 220, active_kcal: 315 }, expected: 220 },
+    { input: { device_active_kcal: 0, active_kcal: 315 }, expected: 0 },
+    { input: { device_active_kcal: null, active_kcal: 315 }, expected: 315 },
+    { input: { device_active_kcal: null, active_kcal: null }, expected: null },
+    { input: {}, expected: null },
+  ])('normalizes $input to $expected kcal', ({ input, expected }) => {
+    const row = { activity: '单车', duration_min: 20, intensity: null, ...input };
+    const parsed = parseDashboardFeed(JSON.stringify(withCardio(row)));
+    expect(parsed.days['2026-12-25'].actual_training!.cardio).toEqual([{ ...row, device_active_kcal: expected }]);
+  });
+
+  test('accepts optional and null metadata without mutating or dropping incoming fields', () => {
+    const empty = { activity: null, duration_min: null, intensity: null, kcal_source: null,
+      is_estimated: null, met: null, weight_kg: null, note: null };
+    const measured = Object.freeze({ active_kcal: 125.5, kcal_source: 'device', is_estimated: false,
+      met: 4.5, weight_kg: 70, note: '热身' });
+    const parsed = validateDashboardFeed(withCardio(empty, measured, {}));
+    expect(parsed.days['2026-12-25'].actual_training!.cardio).toEqual([
+      { ...empty, device_active_kcal: null }, { ...measured, device_active_kcal: 125.5 }, { device_active_kcal: null },
+    ]);
+  });
+
+  test.each([
+    { device_active_kcal: -1 }, { active_kcal: -0.5 },
+    { device_active_kcal: 100, active_kcal: -1 }, { device_active_kcal: -1, active_kcal: 100 },
+    { device_active_kcal: Number.NaN }, { active_kcal: Infinity },
+  ])('rejects an invalid calorie value even when the other alias is valid: %j', (input) => {
+    expect(() => validateDashboardFeed(withCardio(input))).toThrow(/cardio\[0\]\.(device_)?active_kcal/);
   });
 });
 

@@ -6,6 +6,7 @@ import {
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Action, Badge, colors, confirmDelete, errorMessage, ui } from '../../src/theme/theme';
+import { ExerciseOrderControls } from '../../src/components/ExerciseOrderControls';
 import { ExerciseDetails, ExercisePickerModal, useExerciseCatalog } from '../../src/components/ExercisePickerModal';
 import { getAllExercises } from '../../src/data/exerciseLibrary';
 import { hasExerciseMedia } from '../../src/data/exerciseMediaMap';
@@ -16,6 +17,7 @@ import {
   type SessionExercise, type SessionSet, type WorkoutSession,
 } from '../../src/db/database';
 import { cancelRestNotification, requestRestNotifications, useRestTimer } from '../../src/hooks/useRestTimer';
+import { moveExercise } from '../../src/services/exerciseOrder';
 import { shareWorkoutLog } from '../../src/services/logExport';
 import { uploadWorkoutLog } from '../../src/services/githubWorkoutUpload';
 import { correctRest, recordRest, startRest } from '../../src/services/restTimer';
@@ -363,6 +365,7 @@ export default function WorkoutScreen() {
   const [finishing, setFinishing] = useState(false);
   const finishLock = useRef(false);
   const scroll = useRef<ScrollView>(null);
+  const movedExercise = useRef<string | null>(null);
   const content = useRef<View>(null);
   const rows = useRef(new Map<string, View>());
   const draftSaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -487,6 +490,15 @@ export default function WorkoutScreen() {
         scroll.current?.scrollTo({ y: Math.max(0, y - 10), animated: true });
       });
     });
+  }
+
+  function move(key: string, direction: -1 | 1) {
+    const active = current.current;
+    if (!active || active.ended_at || finishLock.current) return;
+    const next = moveExercise(active, key, direction);
+    if (next === active) return;
+    movedExercise.current = key;
+    commit(next);
   }
 
   function updateExercise(key: string, transition: (exercise: SessionExercise) => SessionExercise) {
@@ -746,6 +758,9 @@ export default function WorkoutScreen() {
   const menuItem = session.exercises.find(({ key }) => key === exerciseMenu);
   const menuDefinition = menuItem && catalog.get(menuItem.exercise_id);
   const menuHasMedia = hasExerciseMedia(menuDefinition);
+  const exerciseSummary = session.exercises.length > 0 && (
+    <Text style={ui.muted}>动作顺序：{session.exercises.map(({ name }) => name).join(' → ')}</Text>
+  );
 
   function renderSet(exerciseKey: string, set: SessionSet) {
     return (
@@ -763,7 +778,10 @@ export default function WorkoutScreen() {
       <ScrollView ref={scroll} keyboardShouldPersistTaps="handled">
         <View ref={content} collapsable={false} style={ui.content}>
           {session.ended_at ? (
-            <Text style={ui.muted}>训练已保存，可重新分享 JSON。</Text>
+            <>
+              <Text style={ui.muted}>训练已保存，可重新分享 JSON。</Text>
+              {exerciseSummary}
+            </>
           ) : (
             <>
               {session.exercises.map((exercise, index) => {
@@ -774,12 +792,18 @@ export default function WorkoutScreen() {
                 const definition = catalog.get(exercise.exercise_id);
                 const setRow = (set: SessionSet) => renderSet(exercise.key, set);
                 return (
-                  <View key={exercise.key} style={[ui.card, styles.workoutCard]}>
+                  <View key={exercise.key} style={[ui.card, styles.workoutCard]} onLayout={({ nativeEvent }) => {
+                    if (movedExercise.current !== exercise.key) return;
+                    movedExercise.current = null;
+                    scroll.current?.scrollTo({ y: Math.max(0, nativeEvent.layout.y - 10), animated: true });
+                  }}>
                     <View style={ui.row}>
                       <Badge tone="accent">{String(index + 1).padStart(2, '0')}</Badge>
                       <Text style={[ui.heading, ui.fill]}>{exercise.name}</Text>
                       <Action icon="dots-vertical" label={`${exercise.name}选项`} onPress={() => setExerciseMenu(exercise.key)} />
                     </View>
+                    <ExerciseOrderControls name={exercise.name} position={index} count={session.exercises.length}
+                      disabled={finishing} onMove={(direction) => move(exercise.key, direction)} />
                     <View style={ui.wrap}>
                       {definition && <Badge>{definition.muscle_group}</Badge>}
                       <Badge tone={exercise.load_type === 'bodyweight' ? 'info' : exercise.load_type === 'bodyweight_plus' ? 'warning' : 'neutral'}>
@@ -892,6 +916,7 @@ export default function WorkoutScreen() {
 
       {sheet === 'finish' && (
         <SheetView title={session.ended_at ? '分享训练日志' : '训练收尾'} close={() => { if (!finishing) setSheet(null); }}>
+          {exerciseSummary}
           {!session.ended_at && (
             <>
               <TextInput multiline value={notes} onChangeText={setNotes} placeholder="训练备注（选填）"

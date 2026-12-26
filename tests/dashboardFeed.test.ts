@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import initSqlJs, { type Database, type SqlValue } from 'sql.js';
 import {
-  clearDashboardCache, createBlankDay, createWorkoutSession, deleteDayTemplate, getDashboardCalendarWorkouts, getDashboardDays, getDashboardDayWorkouts,
+  clearDashboardCache, createBlankDay, createSessionExercise, createWorkoutSession, deleteDayTemplate, getActiveWorkout,
+  getDashboardCalendarWorkouts, getDashboardDays, getDashboardDayWorkouts,
   getCalendarAssignment, getDashboardSyncInfo, getWorkoutSession, initializeDatabase, listDayTemplates, listPlans,
-  removeCalendarAssignment, saveDashboardFeed, saveDayTemplate, savePlan, setCalendarAssignment, deferCalendarAssignment, startWorkout,
+  removeCalendarAssignment, saveDashboardFeed, saveDayTemplate, savePlan, saveWorkoutSession, setCalendarAssignment, deferCalendarAssignment, startWorkout,
 } from '../src/db/database';
 import { DEFAULT_PLAN } from '../src/data/defaultPlan';
 import { previewEntries } from '../src/data/dashboardPreview';
@@ -13,6 +14,10 @@ import {
   refreshDashboardFeed, restoreDashboardPreview,
 } from '../src/services/dashboardFeed';
 import { calendarTraining, macroShares, mergeDashboardTraining, nutritionWithSwaps } from '../src/services/dashboardView';
+import { moveExercise } from '../src/services/exerciseOrder';
+import { uploadWorkoutLog } from '../src/services/githubWorkoutUpload';
+import { buildWorkoutLog } from '../src/services/logExport';
+import { startRest } from '../src/services/restTimer';
 import type { DashboardFeedV1, DashboardSource } from '../src/types/dashboardFeed';
 
 let mockSqlite: Database;
@@ -334,6 +339,57 @@ describe('SQLite dashboard cache and upgrade', () => {
     await clearDashboardCache();
     expect(await getDashboardDays(previous, date)).toEqual([]);
     expect(await getWorkoutSession(legacyWorkout.session_id)).not.toBeNull();
+  });
+
+  test('keeps a late warm-up first across SQLite resume, completion, history, export and upload', async () => {
+    const [day] = DEFAULT_PLAN.days;
+    let session = await startWorkout(DEFAULT_PLAN.plan_id, day.day_id, '2024-03-01');
+    const warmup = createSessionExercise({
+      ...day.exercises[1], order: session.exercises.length + 1, exercise_id: 'pec_deck', name: '蝴蝶机热身',
+    }, 'exercise:added');
+    session.exercises.push(warmup);
+    const completed = session.exercises[0].sets[0];
+    completed.log.completed = true;
+    session.activeRest = { ...startRest(90), completedSetKey: completed.key };
+    await saveWorkoutSession(session);
+    Object.assign(warmup.sets[0].log, { actual_weight_kg: 12.5, actual_reps: 8, note: '未完成' });
+    const writes = [];
+    for (let index = 0; index < day.exercises.length; index++) {
+      session = moveExercise(session, warmup.key, -1);
+      writes.push(saveWorkoutSession(session));
+    }
+    await Promise.all(writes);
+    const expected = [warmup.exercise_id, ...day.exercises.map(({ exercise_id }) => exercise_id)];
+    const resumed = (await getActiveWorkout())!;
+    expect(resumed).toEqual(session);
+    expect(resumed.exercises.map(({ exercise_id }) => exercise_id)).toEqual(expected);
+    expect(resumed.exercises[0].sets[0].log).toMatchObject({ actual_weight_kg: 12.5, actual_reps: 8, note: '未完成' });
+    expect(resumed.exercises[1].sets[0]).toEqual(completed);
+    expect(await startWorkout(DEFAULT_PLAN.plan_id, day.day_id, session.date)).toEqual(resumed);
+
+    await saveWorkoutSession({ ...resumed, activeRest: null, ended_at: new Date().toISOString() });
+    expect(await getActiveWorkout()).toBeNull();
+    const history = (await getWorkoutSession(session.session_id))!;
+    expect(history.exercises).toEqual(resumed.exercises);
+    const context = await getDashboardDayWorkouts(session.date, day.day_id, false);
+    const merged = mergeDashboardTraining({
+      day_id: day.day_id, day_type: day.day_type, title: day.title,
+      exercises: day.exercises.map(({ exercise_id, name }) => ({ exercise_id, name, sets_summary: '3×8' })),
+    }, context);
+    expect(merged.status).toBe('completed');
+    expect(merged.rows.map(({ actual }) => actual?.exercise_id)).toEqual(expected);
+    expect(context.planned?.day).toEqual(day);
+    const log = buildWorkoutLog(history);
+    expect(log.schema_version).toBe('workout-log.v1');
+    expect(log.exercises.map(({ exercise_id }) => exercise_id)).toEqual(expected);
+
+    await configureDashboard({ ...source, mode: 'github', repo: 'owner/repo', branch: 'main', path: 'feed.json' }, randomUUID());
+    const fetcher = jest.fn().mockResolvedValueOnce({ status: 404 })
+      .mockResolvedValueOnce({ ok: true, status: 201, json: async () => ({}) });
+    await uploadWorkoutLog(session.session_id, { fetcher });
+    const put = JSON.parse(fetcher.mock.calls[1][1].body);
+    expect(JSON.parse(Buffer.from(put.content, 'base64').toString('utf8'))).toEqual(log);
+    await configureDashboard(source, '');
   });
 
   test('fuses a feed plan with actual local sets and provides the active local plan for starting workouts', async () => {

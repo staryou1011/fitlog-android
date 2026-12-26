@@ -1,6 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { DEFAULT_PLAN } from '../src/data/defaultPlan';
 import { createWorkoutSession, groupPyramidSets } from '../src/db/database';
+import { moveExercise } from '../src/services/exerciseOrder';
 import { buildWorkoutLog } from '../src/services/logExport';
 import { parseTargetReps, parseWorkoutPlan } from '../src/services/planImport';
 import { correctRest, readRest, recordRest, startRest } from '../src/services/restTimer';
@@ -47,6 +48,37 @@ describe('workout-plan.v1', () => {
     exercise.recommended_rest_sec = 90;
     exercise.working_sets[1].set_index = exercise.working_sets[0].set_index;
     expect(() => parseWorkoutPlan(JSON.stringify(plan))).toThrow(/set_index.*重复/);
+  });
+});
+
+describe('exercise order', () => {
+  test('ignores missing keys and moves past either end, including empty and single-item workouts', () => {
+    const session = createWorkoutSession(DEFAULT_PLAN.days[0], 'bounds', null);
+    const [first] = session.exercises;
+    const last = session.exercises[session.exercises.length - 1];
+    expect(moveExercise(session, first.key, -1)).toBe(session);
+    expect(moveExercise(session, last.key, 1)).toBe(session);
+    expect(moveExercise(session, 'removed', 1)).toBe(session);
+    const single = { exercises: [first] };
+    expect(moveExercise(single, first.key, -1)).toBe(single);
+    expect(moveExercise(single, first.key, 1)).toBe(single);
+    expect(moveExercise({ exercises: [] }, first.key, 1).exercises).toEqual([]);
+  });
+
+  test('moves by instance key without swapping drafts between repeated exercises or changing rest', () => {
+    const day = DEFAULT_PLAN.days[0];
+    const exercise = day.exercises[0];
+    const session = createWorkoutSession({ ...day, exercises: [exercise, { ...exercise, order: 2 }] }, 'repeat', null);
+    const [first, second] = session.exercises;
+    first.sets[0].log.completed = true;
+    session.activeRest = { ...startRest(90), completedSetKey: first.sets[0].key };
+    Object.assign(second.sets[0].log, { actual_weight_kg: 15.5, actual_reps: 9, note: '草稿' });
+    const moved = moveExercise(session, first.key, 1);
+    expect(session.exercises[0]).toBe(first);
+    expect(moved.exercises[0]).toBe(second);
+    expect(moved.exercises[1]).toBe(first);
+    expect(moved.activeRest).toBe(session.activeRest);
+    expect(moveExercise(moved, first.key, -1)).toEqual(session);
   });
 });
 
@@ -231,6 +263,29 @@ describeSqlite('FitLog SQLite CRUD', () => {
     expect(active.title).toBe(edited.days[0].title);
     expect(active.exercises.map(({ exercise_id }) => exercise_id))
       .toEqual(edited.days[0].exercises.map(({ exercise_id }) => exercise_id));
+  });
+
+  test('saves the edited order in a plan and a single-day template, including its calendar snapshot', async () => {
+    const plan = newPlan('reordered');
+    await db.createPlan(plan);
+    const [day] = plan.days;
+    const template = (await db.listDayTemplates()).find((item) =>
+      item.source_plan_id === plan.plan_id && item.source_day_id === day.day_id)!;
+    const draft = { exercises: day.exercises.map((exercise) => ({ key: String(exercise.order), exercise })) };
+    const moved = moveExercise(draft, draft.exercises[0].key, 1);
+    const exercises = moved.exercises.map(({ exercise }, position) => ({ ...exercise, order: position + 1 }));
+    const edited = { ...day, exercises };
+    await db.savePlan({ ...plan, days: [edited] });
+    expect((await db.listPlans()).find((item) => item.plan.plan_id === plan.plan_id)?.plan.days).toEqual([edited]);
+    await db.saveDayTemplate({ ...template, day: edited });
+    expect((await db.listDayTemplates()).find((item) => item.template_id === template.template_id)?.day).toEqual(edited);
+    const date = '2026-01-15';
+    await db.setCalendarAssignment(date, 'template', template.template_id);
+    const { planned } = await db.getDashboardDayWorkouts(date, null, false);
+    const started = await db.startWorkout(planned!.planId, planned!.day.day_id, date);
+    expect(started.exercises.map(({ exercise_id }) => exercise_id)).toEqual([
+      day.exercises[1].exercise_id, day.exercises[0].exercise_id, day.exercises[2].exercise_id,
+    ]);
   });
 
   test('rolls back a partial plan update and keeps the existing selection', async () => {

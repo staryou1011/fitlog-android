@@ -15,8 +15,8 @@ const checks = [
   [new RegExp(`versionCode\\s+${expectedVersionCode}\\b`), `versionCode ${app.android?.versionCode}`],
   [new RegExp(`versionName\\s+["']${expectedVersion}["']`), `versionName ${app.version}`],
 ];
-if (app.version !== '1.0.0' || app.android?.versionCode !== 5 || app.android?.package !== 'com.staryou1011.fitlog') {
-  throw new Error('app.json Android identity does not match v1.0.0');
+if (app.version !== '1.0.1' || app.android?.versionCode !== 6 || app.android?.package !== 'com.staryou1011.fitlog') {
+  throw new Error('app.json Android identity does not match v1.0.1');
 }
 for (const [pattern, label] of checks) if (!pattern.test(gradle)) throw new Error(`Android static check failed: ${label}`);
 if (process.argv.includes('--require-release-signing')) {

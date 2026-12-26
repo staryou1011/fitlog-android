@@ -19,6 +19,18 @@ export function trendRangeStart(last: string, range: TrendRange) {
   return range === 'all' ? '0001-01-01' : moveDashboardDate(last, -(range - 1));
 }
 
+export function latestDeficitSummary(energy: TrendSnapshot['energy']) {
+  let latest: { date: string; deficit: number } | null = null;
+  for (const { date, deficit, complete } of energy) {
+    if (complete && deficit !== null && Number.isFinite(deficit) && (!latest || date >= latest.date)) {
+      latest = { date, deficit };
+    }
+  }
+  if (!latest) return '暂无完整记录';
+  const balance = latest.deficit > 0 ? '赤字' : latest.deficit < 0 ? '盈余' : '持平';
+  return `最新 ${latest.date.slice(5)} · ${balance} ${Number(Math.abs(latest.deficit).toFixed(1))} kcal`;
+}
+
 function dateInRange(date: string, first: string, last: string) {
   return date >= first && date <= last;
 }
@@ -62,31 +74,30 @@ function deriveFeedExerciseTrends(days: DailyDashboardEntry[]): ExerciseTrendSer
   return Array.from(result.values());
 }
 
+const workbookDayKey = (date: string) => `date:${date}|workbook`;
+
 export function pointKey(point: Pick<ExerciseTrendPoint, 'session_id' | 'date' | 'source'>) {
+  if (point.source !== 'local' && (!point.session_id || point.session_id.startsWith('workbook-'))) {
+    return workbookDayKey(point.date);
+  }
   return point.session_id ? `session:${point.session_id}` : `date:${point.date}|${point.source}`;
 }
 
 export function mergeExerciseTrends(feed: ExerciseTrendSeries[], local: ExerciseTrendSeries[]) {
   const result = new Map<string, ExerciseTrendSeries>();
   for (const group of [...feed, ...local]) {
-    const key = `${group.exercise_id}|${group.grip ?? ''}`;
+    const key = exerciseTrendKey(group);
     const current = result.get(key) ?? { ...group, points: [] };
     const known = new Map(current.points.map((point) => [pointKey(point), point]));
     for (const point of group.points) {
       const pointKeyValue = pointKey(point);
-      const fallbackKey = point.session_id
-        ? Array.from(known.entries()).find(([, existing]) => existing.date === point.date && !existing.session_id)?.[0]
-        : Array.from(known.entries()).find(([, existing]) => existing.date === point.date && (existing.source === 'workbook' || point.source === 'local'))?.[0];
-      const resolvedKey = fallbackKey ?? pointKeyValue;
-      const previous = known.get(resolvedKey);
-      if (!previous || point.source === 'local') {
-        if (resolvedKey !== pointKeyValue) known.delete(resolvedKey);
-        known.set(pointKeyValue, point);
-      }
+      if (!known.has(pointKeyValue) || point.source === 'local') known.set(pointKeyValue, point);
     }
     current.name = group.name || current.name;
     current.load_type = group.load_type || current.load_type;
-    current.points = Array.from(known.values()).sort((a, b) => a.date.localeCompare(b.date) || (a.session_id ?? '').localeCompare(b.session_id ?? ''));
+    current.points = Array.from(known.values())
+      .filter((point) => point.source !== 'local' || !known.has(workbookDayKey(point.date)))
+      .sort((a, b) => a.date.localeCompare(b.date) || (a.session_id ?? '').localeCompare(b.session_id ?? ''));
     result.set(key, current);
   }
   return Array.from(result.values()).sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'));

@@ -58,18 +58,13 @@ export function mergeDashboardTraining(feed: DashboardTraining | null | undefine
   const status: NonNullable<DashboardTraining['status']> | 'active' = session ? session.ended_at ? 'completed' : 'active'
     : training?.status === 'rest' || training?.day_type === '休' ? 'rest' : training?.status ?? 'planned';
   const actual = session ? fromSession(session).exercises : [];
-  const used = new Set<number>();
-  const rows = (training?.exercises ?? []).map((exercise) => {
-    const index = actual.findIndex((entry, i) => !used.has(i) && (
-      feed ? (exercise.exercise_id && exercise.exercise_id === entry.exercise_id || exercise.name === entry.name)
-        : exercise === training?.exercises[i]
-    ));
-    if (index >= 0) used.add(index);
-    return { exercise, actual: session?.exercises[index] };
+  const remaining = [...(training?.exercises ?? [])];
+  const rows = actual.map((exercise, position) => {
+    const index = remaining.findIndex((entry) => exercise.exercise_id && entry.exercise_id
+      ? exercise.exercise_id === entry.exercise_id : exercise.name === entry.name);
+    return { exercise: index < 0 ? exercise : remaining.splice(index, 1)[0], actual: session?.exercises[position] };
   });
-  for (const [index, exercise] of actual.entries()) {
-    if (!used.has(index)) rows.push({ exercise, actual: session?.exercises[index] });
-  }
+  for (const exercise of remaining) rows.push({ exercise, actual: undefined });
   return { training, status, session, rows, planned, otherSessions: sessions.filter((value) => value !== session) };
 }
 

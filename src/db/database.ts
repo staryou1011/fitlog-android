@@ -133,7 +133,7 @@ export function createSessionSet(key: string, type: SetType, template: PlanSetTe
   };
 }
 
-function loadTypeForExercise(exercise: PlanExercise): LoadType | undefined {
+export function loadTypeForExercise(exercise: PlanExercise): LoadType | undefined {
   if (exercise.load_type) return exercise.load_type;
   if (exercise.load_basis === '自重') return 'bodyweight';
   if (exercise.load_basis === '外加负重') return 'bodyweight_plus';

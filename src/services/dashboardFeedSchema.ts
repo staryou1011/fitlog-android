@@ -1,4 +1,4 @@
-import type { DashboardFeed } from '../types/dashboardFeed';
+import type { DailyDashboardEntry, DashboardFeed } from '../types/dashboardFeed';
 import { isDashboardDate } from './dashboardDates';
 
 type Check = (value: unknown, path: string) => void;
@@ -72,8 +72,11 @@ const actualTraining = shape({
   avg_rir: numberOrNull, last_set_rir: numberOrNull,
   exercises: list(shape({ exercise_id: nullable(nonempty), name: nonempty, grip: nullable(string), load_basis: nullable(string), load_type: actualLoadType, working_sets: integer, warmup_sets: integer,
     total_reps: numberOrNull, volume_kg: numberOrNull, note: nullable(string), sets: list(actualSet) })),
-  cardio: list(shape({ activity: nonempty, duration_min: number, intensity: nonempty,
-    device_active_kcal: numberOrNull, note: nullable(string) })),
+  cardio: list(shape({
+    activity: nullable(string), duration_min: nullable(number), intensity: nullable(string),
+    device_active_kcal: nullable(number), active_kcal: nullable(number), kcal_source: nullable(string),
+    is_estimated: nullable(boolean), met: nullable(number), weight_kg: nullable(number), note: nullable(string),
+  })),
 });
 const actualNutrition = shape({
   has_logs: boolean, diet_complete: boolean, totals: nullable(shape(nullableMacros)),
@@ -120,6 +123,15 @@ export function parseDashboardFeed(text: string): DashboardFeed {
   return validateDashboardFeed(readFeedJson(text));
 }
 
+function normalizeCardio(entry: DailyDashboardEntry): DailyDashboardEntry {
+  const training = entry.actual_training;
+  if (!training?.cardio.length) return entry;
+  const cardio = training.cardio.map((item) => ({
+    ...item, device_active_kcal: item.device_active_kcal ?? item.active_kcal ?? null,
+  }));
+  return { ...entry, actual_training: { ...training, cardio } };
+}
+
 export function validateDashboardFeed(value: unknown): DashboardFeed {
   const feed = record(value, 'feed');
   if (feed.schema_version !== 'dashboard-feed.v1') throw new Error('面板版本不受支持，需要 dashboard-feed.v1');
@@ -133,18 +145,18 @@ export function validateDashboardFeed(value: unknown): DashboardFeed {
       inventory_remain_items: optional(list(shape({ name: nonempty, note: string }))), })),
   })(feed, 'feed');
   const days = record(feed.days, 'days');
+  const normalizedDays: DashboardFeed['days'] = {};
   for (const [key, entry] of Object.entries(days)) {
     if (!isDashboardDate(key)) invalid('days', 'YYYY-MM-DD 日期键');
     const path = `days.${key}`;
     if (record(entry, path).date !== key) invalid(`${path}.date`, '与键一致的日期');
     day(entry, path);
-    const balance = (entry as Record<string, unknown>).energy_balance;
-    if (balance && typeof balance === 'object' && !Array.isArray(balance)) {
-      const energy = balance as Record<string, unknown>;
-      if (energy.diet_complete === false && energy.estimated_deficit_kcal !== null) {
-        invalid(`${path}.energy_balance.estimated_deficit_kcal`, 'diet_complete=false 时必须为 null');
-      }
+    const validated = entry as DailyDashboardEntry;
+    const energy = validated.energy_balance;
+    if (energy?.diet_complete === false && energy.estimated_deficit_kcal !== null) {
+      invalid(`${path}.energy_balance.estimated_deficit_kcal`, 'diet_complete=false 时必须为 null');
     }
+    normalizedDays[key] = normalizeCardio(validated);
   }
   if (revision === 2 || revision === 3) {
     shape({
@@ -190,5 +202,5 @@ export function validateDashboardFeed(value: unknown): DashboardFeed {
       }
     });
   }
-  return value as DashboardFeed;
+  return { ...value as DashboardFeed, days: normalizedDays };
 }

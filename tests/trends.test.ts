@@ -1,4 +1,4 @@
-import { exerciseTrendKey, mergeExerciseTrends, representativeValue, trendRangeStart } from '../src/services/trends';
+import { exerciseTrendKey, latestDeficitSummary, mergeExerciseTrends, representativeValue, trendRangeStart } from '../src/services/trends';
 import type { ExerciseTrendSeries } from '../src/types/dashboardFeed';
 
 describe('trend selectors', () => {
@@ -12,6 +12,21 @@ describe('trend selectors', () => {
     expect(exerciseTrendKey({ exercise_id: 'bench', grip: '正常握' })).not.toBe(exerciseTrendKey({ exercise_id: 'bench', grip: '窄握' }));
   });
 
+  test.each([[125, '赤字 125'], [-62.5, '盈余 62.5'], [0, '持平 0']] as const)(
+    'summarizes the newest complete balance of %s kcal without treating gaps as zero', (deficit, expected) => {
+      const day = { date: '2026-12-24', intake: null, tdee: null, complete: true, deficit };
+      expect(latestDeficitSummary([
+        day, { ...day, date: '2026-12-23', deficit: 99 }, { ...day, date: '2026-12-25', deficit: null },
+        { ...day, date: '2026-12-26', complete: false, deficit: 100 },
+      ])).toBe(`最新 12-24 · ${expected} kcal`);
+    },
+  );
+
+  test('does not invent a balance when no complete measurement is available', () => {
+    expect(latestDeficitSummary([{ date: '2026-12-24', intake: 1200, tdee: null, complete: false, deficit: null }]))
+      .toBe('暂无完整记录');
+  });
+
   test('uses the selected representative metric for each load type', () => {
     const point = {
       date: '2026-12-25', session_id: 's', representative_weight_kg: 60,
@@ -23,14 +38,34 @@ describe('trend selectors', () => {
     expect(representativeValue(point, 'bodyweight')).toBe(12);
   });
 
-  test('deduplicates workbook and local points by session or date while preferring local detail', () => {
-    const feed: ExerciseTrendSeries[] = [{ exercise_id: 'bench', name: 'Bench', grip: 'normal', load_type: 'weighted', points: [
-      { date: '2026-12-25', session_id: null, representative_weight_kg: 50, average_working_weight_kg: 50, extra_load_kg: null, total_reps: 16, working_sets: 2, volume_kg: 800, max_reps: 8, source: 'workbook' },
-    ] }];
-    const local: ExerciseTrendSeries[] = [{ ...feed[0], points: [{ ...feed[0].points[0], session_id: 'local-1', representative_weight_kg: 52, source: 'local' }] }];
-    const merged = mergeExerciseTrends(feed, local);
-    expect(merged[0].points).toHaveLength(1);
-    expect(merged[0].points[0]).toMatchObject({ session_id: 'local-1', representative_weight_kg: 52 });
+  const bench: ExerciseTrendSeries = {
+    exercise_id: 'bench', name: 'Bench', grip: 'normal', load_type: 'weighted', points: [],
+  };
+  const workbook = {
+    date: '2026-12-24', session_id: 'workbook-2026-12-24', representative_weight_kg: 50,
+    average_working_weight_kg: 50, extra_load_kg: null, total_reps: 16, working_sets: 2,
+    volume_kg: 800, max_reps: 8, source: 'workbook',
+  };
+  const local = { ...workbook, session_id: '12345678-1234-4123-8123-123456789abc', representative_weight_kg: 52, source: 'local' };
+
+  test.each([null, 'workbook-2026-12-24'])('keeps the authoritative workbook day for session_id %s instead of a local UUID', (session_id) => {
+    const authoritative = { ...workbook, session_id };
+    const merged = mergeExerciseTrends([{ ...bench, points: [authoritative] }], [{ ...bench, points: [local] }]);
+    expect(merged[0].points).toEqual([authoritative]);
+  });
+
+  test('limits date fallback to the same date, exercise and grip, preserving distinct real sessions', () => {
+    const nextDay = { ...local, date: '2026-12-25', session_id: 'local-next' };
+    const feedSession = { ...workbook, date: nextDay.date, session_id: 'real-session' };
+    const merged = mergeExerciseTrends([{ ...bench, points: [workbook, feedSession] }], [
+      { ...bench, points: [local, nextDay] },
+      { ...bench, grip: 'narrow', points: [local] },
+      { ...bench, exercise_id: 'row', name: 'Row', points: [local] },
+    ]);
+    const points = new Map(merged.map((series) => [exerciseTrendKey(series), series.points]));
+    expect(points.get('bench|normal')).toEqual([workbook, nextDay, feedSession]);
+    expect(points.get('bench|narrow')).toEqual([local]);
+    expect(points.get('row|normal')).toEqual([local]);
   });
 
   test('deduplicates repeated points with the same session id', () => {

@@ -1,9 +1,11 @@
 import { useRef, useState } from 'react';
 import { KeyboardAvoidingView, Modal, Platform, ScrollView, StyleSheet, Switch, Text, TextInput, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
+import { ExerciseOrderControls } from './ExerciseOrderControls';
 import { ExercisePickerModal } from './ExercisePickerModal';
 import { DEFAULT_PLAN } from '../data/defaultPlan';
-import { createPlan, savePlan } from '../db/database';
+import { createPlan, loadTypeForExercise, savePlan } from '../db/database';
+import { moveExercise } from '../services/exerciseOrder';
 import { parseTargetReps, parseWorkoutPlan, planName } from '../services/planImport';
 import { Action, Badge, colors, confirmDelete, errorMessage, ui } from '../theme/theme';
 import type { ExerciseDefinition } from '../types/exercise';
@@ -42,6 +44,7 @@ function wholeNumber(value: string, label: string, min: number, max = Number.MAX
 }
 
 function serializeExercise({ exercise, edits }: DraftExercise, index: number): PlanExercise {
+  if (!Object.keys(edits).length) return { ...exercise, order: index + 1 };
   const work = edits.work === undefined ? exercise.working_sets.length : wholeNumber(edits.work, '工作组数', 0, 99);
   const warmup = edits.warmup === undefined ? exercise.warmup_sets.length : wholeNumber(edits.warmup, '热身组数', 0, 99);
   const reps = edits.reps === undefined ? null : parseTargetReps(edits.reps);
@@ -51,7 +54,7 @@ function serializeExercise({ exercise, edits }: DraftExercise, index: number): P
     throw new Error('目标重量请输入非负数字');
   }
   const rest = edits.rest === undefined ? exercise.recommended_rest_sec : wholeNumber(edits.rest, '推荐休息', 0, 3600);
-  const loadType = (edits.loadType ?? exercise.load_type ?? 'weighted') as LoadType;
+  const loadType = (edits.loadType ?? loadTypeForExercise(exercise) ?? 'weighted') as LoadType;
   const grip = (edits.grip ?? exercise.grip) as GripType;
   const loadBasis: PlanExercise['load_basis'] = loadType === 'bodyweight' ? '\u81ea\u91cd' : loadType === 'bodyweight_plus' ? '\u5916\u52a0\u8d1f\u91cd' : exercise.load_basis;
 
@@ -120,7 +123,7 @@ function ExerciseFields({ item, onEdit }: { item: DraftExercise; onEdit: (field:
         change={(value) => onEdit('rest', value)} />
       <Text style={ui.label}>负重模式</Text>
       <View style={ui.wrap}>
-        {([['weighted', '负重'], ['bodyweight', '自重'], ['bodyweight_plus', '自重+']] as const).map(([value, label]) => <Action pill key={value} selected={(edits.loadType ?? exercise.load_type ?? 'weighted') === value} onPress={() => onEdit('loadType', value)}>{label}</Action>)}
+        {([['weighted', '负重'], ['bodyweight', '自重'], ['bodyweight_plus', '自重+']] as const).map(([value, label]) => <Action pill key={value} selected={(edits.loadType ?? loadTypeForExercise(exercise) ?? 'weighted') === value} onPress={() => onEdit('loadType', value)}>{label}</Action>)}
       </View>
       <Text style={ui.label}>握法 / 握距</Text>
       <View style={ui.wrap}>
@@ -156,16 +159,6 @@ export function PlanEditorModal({ existing, onClose, onSaved, isActive, persistP
 
   function editDay(id: string, update: (day: DraftDay) => DraftDay) {
     setDays((current) => current.map((day) => day.day_id === id ? update(day) : day));
-  }
-
-  function move(dayId: string, index: number, direction: -1 | 1) {
-    editDay(dayId, (day) => {
-      const exercises = [...day.exercises];
-      const target = index + direction;
-      if (target < 0 || target >= exercises.length) return day;
-      [exercises[index], exercises[target]] = [exercises[target], exercises[index]];
-      return { ...day, exercises };
-    });
   }
 
   function add(definition: ExerciseDefinition) {
@@ -284,6 +277,8 @@ export function PlanEditorModal({ existing, onClose, onSaved, isActive, persistP
                         onPress={() => setExpanded(expanded === item.key ? null : item.key)} />
                     </View>
                     <Text style={ui.muted}>{item.edits.work ?? item.exercise.working_sets.length} 个工作组 · {item.edits.rest ?? item.exercise.recommended_rest_sec} 秒休息</Text>
+                    <ExerciseOrderControls name={item.exercise.name} position={position} count={day.exercises.length}
+                      disabled={saving} onMove={(direction) => editDay(day.day_id, (draft) => moveExercise(draft, item.key, direction))} />
                     {expanded === item.key && (
                       <>
                         <ExerciseFields item={item} onEdit={(field, value) => editDay(day.day_id, (draft) => ({
@@ -291,8 +286,6 @@ export function PlanEditorModal({ existing, onClose, onSaved, isActive, persistP
                             ? { ...row, edits: { ...row.edits, [field]: value } } : row),
                         }))} />
                         <View style={ui.wrap}>
-                          <Action icon="arrow-up" label="上移动作" disabled={position === 0} onPress={() => move(day.day_id, position, -1)} />
-                          <Action icon="arrow-down" label="下移动作" disabled={position === day.exercises.length - 1} onPress={() => move(day.day_id, position, 1)} />
                           <Action danger icon="trash-can-outline" onPress={() => confirmDelete(
                             '删除计划动作', `从「${day.title}」移除「${item.exercise.name}」？保存计划后生效。`,
                             () => editDay(day.day_id, (draft) => ({ ...draft, exercises: draft.exercises.filter((row) => row.key !== item.key) })),

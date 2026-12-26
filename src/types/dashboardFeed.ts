@@ -112,10 +112,15 @@ export interface ActualExercise {
 }
 
 export interface ActualCardio {
-  activity: string;
-  duration_min: number;
-  intensity: string;
-  device_active_kcal: number | null;
+  activity?: string | null;
+  duration_min?: number | null;
+  intensity?: string | null;
+  device_active_kcal?: number | null;
+  active_kcal?: number | null;
+  kcal_source?: string | null;
+  is_estimated?: boolean | null;
+  met?: number | null;
+  weight_kg?: number | null;
   note?: string | null;
 }
 
