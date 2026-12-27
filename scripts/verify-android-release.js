@@ -15,10 +15,28 @@ const checks = [
   [new RegExp(`versionCode\\s+${expectedVersionCode}\\b`), `versionCode ${app.android?.versionCode}`],
   [new RegExp(`versionName\\s+["']${expectedVersion}["']`), `versionName ${app.version}`],
 ];
-if (app.version !== '1.0.1' || app.android?.versionCode !== 6 || app.android?.package !== 'com.staryou1011.fitlog') {
-  throw new Error('app.json Android identity does not match v1.0.1');
+if (app.version !== '1.1.0' || app.android?.versionCode !== 7 || app.android?.package !== 'com.staryou1011.fitlog') {
+  throw new Error('app.json Android identity does not match v1.1.0');
 }
 for (const [pattern, label] of checks) if (!pattern.test(gradle)) throw new Error(`Android static check failed: ${label}`);
+const manifest = fs.readFileSync(path.join(root, 'android/app/src/main/AndroidManifest.xml'), 'utf8');
+const stepsManifest = fs.readFileSync(path.join(root, 'modules/fitlog-steps/android/src/main/AndroidManifest.xml'), 'utf8');
+for (const name of ['android.permission.health.READ_STEPS', 'android.permission.ACTIVITY_RECOGNITION']) {
+  if (!manifest.includes(`android:name="${name}"`)) throw new Error(`Missing Android permission: ${name}`);
+}
+if (/android\.permission\.(?:ACCESS_(?:FINE|COARSE|BACKGROUND)_LOCATION|health\.(?!READ_STEPS"))/.test(manifest + stepsManifest)) {
+  throw new Error('Unexpected Android health or location permission');
+}
+for (const declaration of ['android.permission.START_VIEW_PERMISSION_USAGE', 'android.intent.action.VIEW_PERMISSION_USAGE', 'android.intent.category.HEALTH_PERMISSIONS']) {
+  if (!stepsManifest.includes(declaration)) throw new Error(`Missing Health Connect privacy declaration: ${declaration}`);
+}
+const workflow = fs.readFileSync(path.join(root, '.github/workflows/android-apk-release.yml'), 'utf8');
+for (const requirement of ['ANDROID_KEYSTORE_BASE64', 'ANDROID_KEYSTORE_PASSWORD', 'ANDROID_KEY_ALIAS', 'ANDROID_KEY_PASSWORD']) {
+  if (!workflow.includes(`secrets.${requirement}`)) throw new Error(`Missing release signing reference: ${requirement}`);
+}
+if (!/buildTypes\.release\.signingConfig = signingConfigs\.release[\s\S]*verify-android-release\.js --require-release-signing[\s\S]*gradlew assembleRelease[\s\S]*verify-apk-signature\.js/.test(workflow)) {
+  throw new Error('Missing release signing or APK verification stage');
+}
 if (process.argv.includes('--require-release-signing')) {
   if (!/buildTypes\.release\.signingConfig\s*=\s*signingConfigs\.release/.test(gradle)) throw new Error('release signingConfig is not signingConfigs.release');
   if (!/signingConfigs\s*\{[\s\S]*release\s*\{/.test(gradle)) throw new Error('release signing config block missing');

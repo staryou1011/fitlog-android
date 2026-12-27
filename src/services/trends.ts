@@ -1,4 +1,5 @@
-import { getDashboardDays, getDashboardSyncInfo, getLocalExerciseTrends } from '../db/database';
+import { getDailySteps, getDashboardDays, getDashboardSyncInfo, getLocalExerciseTrends } from '../db/database';
+import { stepTrend } from './steps';
 import type {
   ActualExercise, ActualLoadType, DashboardHistorySeries, DailyDashboardEntry,
   ExerciseTrendPoint, ExerciseTrendSeries,
@@ -8,6 +9,7 @@ import { moveDashboardDate } from './dashboardDates';
 export type TrendRange = 7 | 14 | 30 | 'all';
 
 export interface TrendSnapshot {
+  steps: ReturnType<typeof stepTrend>;
   first: string;
   last: string;
   weight: Array<{ date: string; value: number | null }>;
@@ -125,8 +127,8 @@ function seriesOrFallback(series: DashboardHistorySeries | null | undefined, day
 
 export async function getTrendSnapshot(last: string, range: TrendRange): Promise<TrendSnapshot> {
   const first = trendRangeStart(last, range);
-  const [info, days, local] = await Promise.all([
-    getDashboardSyncInfo(), getDashboardDays(first, last), getLocalExerciseTrends(first, last),
+  const [info, days, local, steps] = await Promise.all([
+    getDashboardSyncInfo(), getDashboardDays(first, last), getLocalExerciseTrends(first, last), getDailySteps(first, last),
   ]);
   const history = seriesOrFallback(info.historySeries, days, first, last);
   const feedGroups = (info.exerciseTrends ?? deriveFeedExerciseTrends(days)).map((group) => ({
@@ -135,6 +137,7 @@ export async function getTrendSnapshot(last: string, range: TrendRange): Promise
   const exercises = mergeExerciseTrends(feedGroups, local);
   return {
     first, last,
+    steps: stepTrend(days, steps, first, last),
     weight: history.weight.map((point) => ({ date: point.date, value: point.weight_kg })),
     energy: history.energy.map((point) => ({ date: point.date, intake: point.intake_kcal, tdee: point.estimated_tdee_kcal, deficit: point.diet_complete ? point.estimated_deficit_kcal : null, complete: point.diet_complete })),
     exercises,

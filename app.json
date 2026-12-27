@@ -2,16 +2,16 @@
   "expo": {
     "name": "FitLog",
     "slug": "fitlog-android",
-    "version": "1.0.1",
+    "version": "1.1.0",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
     "scheme": "fitlog",
     "userInterfaceStyle": "dark",
     "android": {
       "package": "com.staryou1011.fitlog",
-      "versionCode": 6,
+      "versionCode": 7,
       "allowBackup": false,
-      "permissions": ["POST_NOTIFICATIONS", "VIBRATE", "REQUEST_INSTALL_PACKAGES", "INTERNET"],
+      "permissions": ["POST_NOTIFICATIONS", "VIBRATE", "REQUEST_INSTALL_PACKAGES", "INTERNET", "android.permission.health.READ_STEPS", "android.permission.ACTIVITY_RECOGNITION"],
       "adaptiveIcon": {
         "foregroundImage": "./assets/adaptive-icon.png",
         "backgroundColor": "#101411"

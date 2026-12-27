@@ -137,7 +137,7 @@ export default function SettingsScreen() {
         </View>
         <View style={ui.card}>
           <SectionHeading icon="cloud-upload-outline">训练记录上传</SectionHeading>
-          <Text style={ui.muted}>仓库留空时复用已配置的看板 GitHub 源，上传目录默认为 inbox/workouts。</Text>
+          <Text style={ui.muted}>仅上传至看板使用的 GitHub 私有仓库和同一分支。仓库留空可复用看板源，训练目录默认为 inbox/workouts。</Text>
           <Text style={ui.label}>上传仓库（owner/repo，可选）</Text>
           <TextInput value={uploadConfig.repo} onChangeText={(repo) => setUploadConfig({ ...uploadConfig, repo })}
             autoCapitalize="none" autoCorrect={false} editable={!loading && !busy} placeholder="复用看板同步源" placeholderTextColor={colors.muted} style={ui.input} />

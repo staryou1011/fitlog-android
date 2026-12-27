@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import MaterialCommunityIcons from '@expo/vector-icons/MaterialCommunityIcons';
 import { router, useFocusEffect, useLocalSearchParams } from 'expo-router';
-import { ActivityIndicator, Modal, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, Modal, Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { DashboardSyncModal, SyncFeedback, SyncRefresh, SyncTime } from './DashboardSync';
+import { DailyStepsCard } from './DailyStepsCard';
 import { Donut, StackedBar } from './FitLogCharts';
 import { DashboardNutritionCards, DashboardPeriodCard } from './DashboardNutrition';
 import { PlanManager } from './PlanManager';
@@ -86,8 +87,8 @@ function SegmentBar({ selected, onSelect }: { selected: BoardTab; onSelect: (tab
 }
 
 
-function EnergyView({ entry }: { entry?: DailyDashboardEntry }) {
-  if (!entry) return <FocusCard><Text style={ui.subtitle}>暂无面板数据</Text><Text style={ui.muted}>同步或导入 dashboard-feed.v1 JSON 后，这里会显示真实数据。</Text></FocusCard>;
+function EnergyView({ entry, children }: { entry?: DailyDashboardEntry; children: React.ReactNode }) {
+  if (!entry) return <>{children}<FocusCard><Text style={ui.subtitle}>暂无面板数据</Text><Text style={ui.muted}>同步或导入 dashboard-feed.v1 JSON 后，这里会显示真实数据。</Text></FocusCard></>;
   const energy = entry.energy_balance;
   const status = energy?.status ?? 'incomplete';
   const expenditure = energy ? [energy.baseline_tdee_kcal, energy.strength_kcal, energy.cardio_kcal, energy.stairs_kcal] : [];
@@ -100,6 +101,7 @@ function EnergyView({ entry }: { entry?: DailyDashboardEntry }) {
       {energy?.note && <Text style={ui.muted}>{energy.note}</Text>}
       {(!energy || energy.status === 'incomplete') && <Text style={ui.muted}>饮食或训练数据未完整记录，赤字保持暂无。</Text>}
     </FocusCard>
+    {children}
     <FocusCard>
       <CardHeading icon="chart-bar" eyebrow="消耗拆解" title="今日公式估算来源" />
       {energy ? <>
@@ -352,7 +354,17 @@ export default function DashboardBoard() {
   const [modal, setModal] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
-  const { info, revision } = useDashboardFeed();
+  const { info, revision, refreshing, refresh } = useDashboardFeed();
+  const lastDate = useRef(today);
+  const loadedDate = useRef('');
+
+  useEffect(() => {
+    if (lastDate.current !== today && date === lastDate.current && !routeDate) {
+      setDate(today);
+      setMonth(today.slice(0, 7));
+    }
+    lastDate.current = today;
+  }, [today, date, routeDate]);
 
   useEffect(() => {
     if (routeDate && isDashboardDate(routeDate)) {
@@ -364,13 +376,15 @@ export default function DashboardBoard() {
   }, [manage, routeDate, view]);
 
   const load = useCallback(async () => {
-    setLoading(true); setError('');
+    if (loadedDate.current !== date) setLoading(true);
+    setError('');
     try {
       const days = await getDashboardDays(date);
       const preview = info?.preview ? previewEntries(today) : [];
       const selectedEntry = (info?.preview ? preview.find((item) => item.date === date) : days[0]) as DailyDashboardEntry | undefined;
       const workoutContext = await getDashboardDayWorkouts(date, selectedEntry?.training?.day_id ?? null, date === today);
       const localActive = await getActiveWorkout();
+      loadedDate.current = date;
       setEntry(selectedEntry);
       setContext(workoutContext); setActive(localActive);
     } catch (reason) { setError(errorMessage(reason)); }
@@ -380,7 +394,9 @@ export default function DashboardBoard() {
   useFocusEffect(useCallback(() => { void load(); }, [load]));
 
   const title = tabs.find((item) => item.key === tab)?.label ?? '看板';
-  const content = tab === 'energy' ? <EnergyView entry={entry} />
+  const content = tab === 'energy' ? <EnergyView entry={entry}>
+    <DailyStepsCard key={date} date={date} entry={info?.preview ? undefined : entry} onSettings={() => setModal(true)} />
+  </EnergyView>
     : tab === 'training' ? <TrainingView date={date} entry={entry} context={context} active={active} />
       : tab === 'nutrition' ? <NutritionView entry={entry} />
         : <PlanView date={date} entry={entry} context={context} month={month} setMonth={setMonth} today={today} manage={manage} period={info?.period ?? null} revision={revision} onPlanChanged={() => void load()} onDate={(value) => { setDate(value); setMonth(value.slice(0, 7)); }} />;
@@ -389,7 +405,8 @@ export default function DashboardBoard() {
     <View style={styles.top}>{routeDate && <Action icon="arrow-left" label="返回" onPress={() => { if (router.canGoBack()) router.back(); else router.replace('/(tabs)/dashboard'); }} />}<View style={styles.topLeft}><Text style={[ui.title, styles.topTitle]} numberOfLines={1}>看板</Text><SyncTime /></View><SyncRefresh compact /><Action icon="cog-outline" label="同步设置" onPress={() => setModal(true)} /></View>
     <View style={styles.segmentSlot}><SegmentBar selected={tab} onSelect={setTab} /></View>
     <View style={styles.dateSlot}><DateBar date={date} today={today} onChange={(value) => { setDate(value); setMonth(value.slice(0, 7)); }} /></View>
-    <View style={styles.contentViewport}><ScrollView style={styles.contentScroll} contentContainerStyle={ui.content} keyboardShouldPersistTaps="handled">
+    <View style={styles.contentViewport}><ScrollView style={styles.contentScroll} contentContainerStyle={ui.content} keyboardShouldPersistTaps="handled"
+      refreshControl={<RefreshControl refreshing={refreshing} onRefresh={refresh} colors={[colors.accent]} progressBackgroundColor={colors.panel} />}>
       <SyncFeedback />
       {!!active && tab !== 'training' && <LocalTraining session={active} />}
       {!!error && <Text style={ui.warning}>{error}</Text>}

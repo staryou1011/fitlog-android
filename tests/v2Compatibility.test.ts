@@ -55,6 +55,16 @@ function v2Feed(): DashboardFeedV2 {
 }
 
 describe('dashboard-feed revision 2 and 3 compatibility', () => {
+  test.each([2, 3])('preserves daily steps alongside revision %s without changing calories', (revision) => {
+    const feed = v2Feed();
+    const energy = feed.days['2026-12-25'].energy_balance!;
+    Object.assign(energy, { steps: 0, steps_source: 'health_connect', steps_updated_at: '2026-12-25T01:00:00Z' });
+    const payload = { ...feed, feed_revision: revision, history_series: { weight: [], energy: [] }, exercise_trends: [] };
+    expect(validateDashboardFeed(payload).days['2026-12-25'].energy_balance).toMatchObject({ steps: 0, estimated_deficit_kcal: null });
+    energy.steps = -1;
+    expect(() => validateDashboardFeed(payload)).toThrow('energy_balance.steps');
+  });
+
   test('validates the new energy, actual training and nutrition contract with nulls', () => {
     const feed = validateDashboardFeed(v2Feed()) as DashboardFeedV2;
     expect(feed).toMatchObject({ feed_revision: 2 });

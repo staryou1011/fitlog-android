@@ -65,7 +65,13 @@ export interface EnergyProfile {
   is_estimated: boolean;
 }
 
-export interface EnergyBalance {
+export interface FeedActivity {
+  steps?: number | null;
+  steps_source?: string | null;
+  steps_updated_at?: string | null;
+}
+
+export interface EnergyBalance extends FeedActivity {
   intake_kcal: number | null;
   diet_complete: boolean;
   baseline_tdee_kcal: number | null;
@@ -241,6 +247,7 @@ export interface DailyDashboardEntry {
   training?: DashboardTraining | null;
   nutrition?: DashboardNutrition | null;
   energy_balance?: EnergyBalance | null;
+  actual_activity?: FeedActivity | null;
   actual_training?: ActualTraining | null;
   actual_nutrition?: ActualNutrition | null;
 }
@@ -292,6 +299,8 @@ export interface DashboardSource {
   branch: string;
   path: string;
   autoSync: boolean;
+  uploadActivity?: boolean;
+  autoUpload?: boolean;
 }
 
 export interface DashboardSyncState {

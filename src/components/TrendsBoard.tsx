@@ -1,13 +1,14 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useFocusEffect } from 'expo-router';
 import MaterialCommunityIcons from '@expo/vector-icons/MaterialCommunityIcons';
-import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { BarChart, DualLegend, DualLine, SparkLine } from './FitLogCharts';
 import { localDateKey } from '../services/dashboardDates';
 import { exerciseTrendKey, getTrendSnapshot, latestDeficitSummary, representativeValue, type TrendRange, type TrendSnapshot } from '../services/trends';
 import { Badge, colors, ui } from '../theme/theme';
 import { useDashboardFeed } from '../hooks/useDashboardFeed';
+import { SyncFeedback, SyncRefresh, SyncTime } from './DashboardSync';
 
 const ranges: Array<{ value: TrendRange; label: string }> = [
   { value: 7, label: '7天' }, { value: 14, label: '14天' }, { value: 30, label: '30天' }, { value: 'all', label: '全部' },
@@ -27,7 +28,7 @@ export default function TrendsBoard() {
   const [selectedExercise, setSelectedExercise] = useState<string>('');
   const [error, setError] = useState('');
   const last = localDateKey();
-  const { revision } = useDashboardFeed();
+  const { revision, refreshing, refresh } = useDashboardFeed();
   const load = useCallback(async () => {
     setError('');
     try { setSnapshot(await getTrendSnapshot(last, range)); }
@@ -48,11 +49,21 @@ export default function TrendsBoard() {
     return values.length ? values.reduce((sum, value) => sum + value, 0) / values.length : 0;
   }, [selected]);
   return <SafeAreaView style={ui.screen} edges={['top', 'left', 'right']}>
-    <View style={styles.top}><Text style={ui.title} numberOfLines={1}>趋势</Text><Badge tone="info">公式估算</Badge></View>
-    <ScrollView style={styles.scroll} contentContainerStyle={ui.content}>
+    <View style={styles.top}><Text style={ui.title} numberOfLines={1}>趋势</Text><View style={ui.fill}><SyncTime /></View><SyncRefresh compact /></View>
+    <ScrollView style={styles.scroll} contentContainerStyle={ui.content}
+      refreshControl={<RefreshControl refreshing={refreshing} onRefresh={refresh} colors={[colors.accent]} progressBackgroundColor={colors.panel} />}>
+      <SyncFeedback />
       <View style={styles.rangeRow}>{ranges.map((item) => <Pressable key={String(item.value)} onPress={() => setRange(item.value)} style={[styles.rangePill, range === item.value && styles.rangeSelected]}><Text style={[styles.rangeText, range === item.value && styles.rangeSelectedText]}>{item.label}</Text></Pressable>)}</View>
       {error && <Text style={ui.warning}>{error}</Text>}
       {!snapshot ? <ActivityIndicator color={colors.accent} /> : <>
+        <Card>
+          <View style={ui.wrap}><Text style={ui.heading}>每日步数</Text>
+            <Badge tone="info">{snapshot.steps.average === null ? '未记' : `日均 ${snapshot.steps.average.toLocaleString('zh-CN')} 步`}</Badge>
+          </View>
+          {snapshot.steps.count ? <SparkLine values={snapshot.steps.points.map((point) => point.value)} dates={snapshot.steps.points.map((point) => point.date)}
+            unit="步" label="每日步数趋势" legend="步数" color={colors.accent} /> : <Empty>当前范围暂无完整步数</Empty>}
+          <Text style={ui.muted}>已记录 {snapshot.steps.count} 天。未记和计步器部分步数不计入均值；为避免与爬楼机等有氧重复，不额外计算热量。</Text>
+        </Card>
         <Card><Text style={ui.heading}>体重变化</Text><Text style={ui.muted}>晨重缺失日期保持断点，不连假线。</Text>{snapshot.weight.some((point) => point.value !== null) ? <SparkLine values={snapshot.weight.map((point) => point.value)} dates={weightDates} unit="kg" label="晨重趋势" legend="晨重" color={colors.info} /> : <Empty>当前范围没有晨重记录</Empty>}</Card>
         <Card>
           <Text style={ui.heading}>能量时序</Text>

@@ -58,6 +58,7 @@ function normalizeSource(source: DashboardSource): DashboardSource {
   return {
     mode: source.mode, url: source.url.trim(), repo: source.repo.trim(),
     branch: source.branch.trim(), path: source.path.trim(), autoSync: source.autoSync,
+    ...(source.mode === 'github' && source.uploadActivity ? { uploadActivity: true, autoUpload: Boolean(source.autoUpload) } : {}),
   };
 }
 

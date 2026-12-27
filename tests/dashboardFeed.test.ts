@@ -2,7 +2,8 @@ import { randomUUID } from 'node:crypto';
 import initSqlJs, { type Database, type SqlValue } from 'sql.js';
 import {
   clearDashboardCache, createBlankDay, createSessionExercise, createWorkoutSession, deleteDayTemplate, getActiveWorkout,
-  getDashboardCalendarWorkouts, getDashboardDays, getDashboardDayWorkouts,
+  getDashboardCalendarWorkouts, getDashboardDays, getDashboardDayWorkouts, getDailySteps, getCloudUpload,
+  listCloudUploads, saveCloudUpload, saveDailySteps,
   getCalendarAssignment, getDashboardSyncInfo, getWorkoutSession, initializeDatabase, listDayTemplates, listPlans,
   removeCalendarAssignment, saveDashboardFeed, saveDayTemplate, savePlan, saveWorkoutSession, setCalendarAssignment, deferCalendarAssignment, startWorkout,
 } from '../src/db/database';
@@ -16,6 +17,8 @@ import {
 import { calendarTraining, macroShares, mergeDashboardTraining, nutritionWithSwaps } from '../src/services/dashboardView';
 import { moveExercise } from '../src/services/exerciseOrder';
 import { uploadWorkoutLog } from '../src/services/githubWorkoutUpload';
+import { buildActivityLog } from '../src/services/steps';
+import { getTrendSnapshot } from '../src/services/trends';
 import { buildWorkoutLog } from '../src/services/logExport';
 import { startRest } from '../src/services/restTimer';
 import type { DashboardFeedV1, DashboardSource } from '../src/types/dashboardFeed';
@@ -88,6 +91,16 @@ function response(body: unknown, { status = 200, etag = 'W/"response"', url }: {
 }
 
 describe('dashboard-feed.v1 schema', () => {
+  test('accepts activity-only entries and validates optional step fields without fabricating energy', () => {
+    const data = { steps: 0, steps_source: 'manual', steps_updated_at: '2024-02-29T09:25:00Z' };
+    const wrap = (activity: unknown) => JSON.stringify({ ...sample, days: { [date]: { date, actual_activity: activity } } });
+    expect(parseDashboardFeed(wrap(data)).days[date]).toEqual({ date, actual_activity: data });
+    expect(parseDashboardFeed(wrap({ steps: null })).days[date].actual_activity?.steps).toBeNull();
+    for (const bad of [{ steps: -1 }, { steps: 1.5 }, { steps: '0' }, { steps_updated_at: 'today' }]) {
+      expect(() => parseDashboardFeed(wrap(bad))).toThrow('actual_activity');
+    }
+  });
+
   test('round-trips a UTF-8 feed and accepts omitted or nullable optional fields', () => {
     expect(parseDashboardFeed('\uFEFF' + JSON.stringify(sample))).toEqual(sample);
     const minimal = { ...sample, coach_note: null, days: { [date]: { date, nutrition: null } } };
@@ -238,6 +251,10 @@ describe('SQLite dashboard cache and upgrade', () => {
     const sqlite = await initSqlJs();
     mockSqlite = new sqlite.Database();
     mockSqlite.run(`
+      PRAGMA user_version = 1;
+      CREATE TABLE cloud_uploads (session_id TEXT PRIMARY KEY, path TEXT NOT NULL, payload_hash TEXT NOT NULL,
+        status TEXT NOT NULL, remote_sha TEXT, attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT, updated_at TEXT NOT NULL);
+      INSERT INTO cloud_uploads VALUES ('legacy', 'inbox/workouts/legacy.json', 'hash', 'uploaded', 'sha', 1, NULL, '2024-02-01');
       CREATE TABLE app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE workout_sessions (session_id TEXT PRIMARY KEY, started_at TEXT NOT NULL, ended_at TEXT, body TEXT NOT NULL);
       CREATE TABLE set_logs (session_id TEXT NOT NULL REFERENCES workout_sessions(session_id) ON DELETE CASCADE,
@@ -262,11 +279,43 @@ describe('SQLite dashboard cache and upgrade', () => {
     const record = await getWorkoutSession(legacyWorkout.session_id);
     expect(record?.exercises[0].sets[0]).toEqual(originalSet);
     expect(readRows('SELECT value FROM app_settings WHERE key = ?', ['unrelated-preference'])).toEqual([{ value: 'retained' }]);
-    expect(readRows('PRAGMA user_version', [])).toEqual([{ user_version: 1 }]);
+    expect(readRows('PRAGMA user_version', [])).toEqual([{ user_version: 2 }]);
+    expect(await getCloudUpload('legacy')).toMatchObject({ status: 'uploaded', remote_sha: 'sha', target: null });
+    expect(await getDailySteps(date)).toEqual([]);
     expect(readRows("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('day_templates', 'day_template_exercises', 'calendar_assignments', 'cloud_uploads') ORDER BY name", [])).toEqual([
       { name: 'calendar_assignments' }, { name: 'cloud_uploads' }, { name: 'day_template_exercises' }, { name: 'day_templates' },
     ]);
     expect(await getDashboardCalendarWorkouts(date, date)).toMatchObject([{ day_id: legacyWorkout.day_id, ended_at: legacyWorkout.ended_at }]);
+  });
+
+  test('isolates activity from training, keeps pending edits across upload races and does not requeue unchanged days', async () => {
+    const id = `activity:${date}`;
+    await saveDailySteps([{ date, change: { health: 75 } }]);
+    const initial = (await getDailySteps(date))[0];
+    const log = buildActivityLog(initial)!;
+    const queued = (await getCloudUpload(id))!;
+    expect(queued).toMatchObject({ status: 'pending', path: `inbox/activity/${date}.json` });
+    expect((await listCloudUploads()).some((item) => item.session_id === id)).toBe(false);
+    expect(await listCloudUploads('pending')).toEqual([]);
+    await saveDailySteps([{ date, change: { manual: 0 } }, { date, change: { health: 125 } }]);
+    await saveCloudUpload({ ...queued, status: 'uploaded', remote_sha: 'sha', target: 'owner/repo:main' }, log);
+    const pending = (await getCloudUpload(id))!;
+    expect(pending).toMatchObject({ status: 'pending', remote_sha: 'sha' });
+    const manual = (await getDailySteps(date))[0];
+    expect(manual).toMatchObject({ hc_steps: 125, manual_steps: 0 });
+    await saveCloudUpload({ ...pending, status: 'uploaded' }, buildActivityLog(manual)!);
+    await saveDailySteps([{ date, change: { health: 135 } }]);
+    expect((await getCloudUpload(id))?.status).toBe('uploaded');
+    expect((await getDailySteps(date))[0].updated_at).toBe(manual.updated_at);
+    await saveDashboardFeed({ ...sample, days: { [date]: { date, actual_activity: { steps: 300 } } } }, {});
+    expect((await getTrendSnapshot(date, 7)).steps).toMatchObject({ count: 1, average: 0 });
+    await saveDailySteps([{ date, change: { manual: null } }]);
+    expect((await getTrendSnapshot(date, 7)).steps.average).toBe(135);
+    await saveDailySteps([{ date, change: { health: null } }]);
+    expect((await getTrendSnapshot(date, 7)).steps.average).toBe(300);
+    expect(await getCloudUpload(id)).toBeNull();
+    await clearDashboardCache();
+    expect((await getTrendSnapshot(date, 7)).steps.average).toBeNull();
   });
 
   test('creates day templates and keeps manual calendar assignments above feed/default planning', async () => {
@@ -384,10 +433,11 @@ describe('SQLite dashboard cache and upgrade', () => {
     expect(log.exercises.map(({ exercise_id }) => exercise_id)).toEqual(expected);
 
     await configureDashboard({ ...source, mode: 'github', repo: 'owner/repo', branch: 'main', path: 'feed.json' }, randomUUID());
-    const fetcher = jest.fn().mockResolvedValueOnce({ status: 404 })
+    const fetcher = jest.fn().mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({ private: true, full_name: 'owner/repo' }) })
+      .mockResolvedValueOnce({ status: 404 })
       .mockResolvedValueOnce({ ok: true, status: 201, json: async () => ({}) });
     await uploadWorkoutLog(session.session_id, { fetcher });
-    const put = JSON.parse(fetcher.mock.calls[1][1].body);
+    const put = JSON.parse(fetcher.mock.calls[2][1].body);
     expect(JSON.parse(Buffer.from(put.content, 'base64').toString('utf8'))).toEqual(log);
     await configureDashboard(source, '');
   });

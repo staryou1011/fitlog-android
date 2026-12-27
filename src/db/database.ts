@@ -3,6 +3,7 @@ import { DEFAULT_PLAN } from '../data/defaultPlan';
 import { BUILTIN_EXERCISES } from '../data/exerciseLibrary';
 import { correctRest, type ActiveRest } from '../services/restTimer';
 import { isDashboardDate, localDateKey } from '../services/dashboardDates';
+import { activityPath, buildActivityLog, changeSteps, uploadTarget, type DailySteps, type StepChange } from '../services/steps';
 import type {
   DailyDashboardEntry, DashboardFeed, DashboardSource, DashboardHistorySeries, DashboardSyncState,
   ExerciseTrendPoint, ExerciseTrendSeries,
@@ -281,6 +282,15 @@ const schema = `
     last_error TEXT,
     updated_at TEXT NOT NULL
   );
+  CREATE TABLE IF NOT EXISTS daily_steps (
+    date TEXT PRIMARY KEY,
+    timezone TEXT NOT NULL,
+    manual_steps INTEGER CHECK (manual_steps >= 0),
+    hc_steps INTEGER CHECK (hc_steps >= 0),
+    sensor_steps INTEGER CHECK (sensor_steps >= 0),
+    counter_base INTEGER, counter_last INTEGER, counter_boot INTEGER,
+    updated_at TEXT NOT NULL
+  );
   CREATE INDEX IF NOT EXISTS calendar_assignment_range ON calendar_assignments(date);
   CREATE INDEX IF NOT EXISTS trend_sessions_date ON workout_sessions(json_extract(body, '$.date'));
   CREATE INDEX IF NOT EXISTS workout_calendar_date ON workout_sessions(json_extract(body, '$.date'));
@@ -304,6 +314,8 @@ export type CalendarAssignmentSource = 'manual' | 'feed' | 'default';
 export type CloudUploadStatus = 'pending' | 'uploaded' | 'failed' | 'conflict';
 export interface CloudUploadRecord {
   session_id: string;
+  target?: string | null;
+  conflict_sha?: string | null;
   path: string;
   payload_hash: string;
   status: CloudUploadStatus;
@@ -368,9 +380,13 @@ function getDatabase(): Promise<SQLiteDatabase> {
           const initial = await readActivePlanId(db);
           if (initial) await selectPlan(db, initial);
         }
-         await ensureDayTemplateLibrary(db);
-         const schemaVersion = await db.getFirstAsync<{ user_version: number }>('PRAGMA user_version');
-         if ((schemaVersion?.user_version ?? 0) < 1) await db.execAsync('PRAGMA user_version = 1;');
+        await ensureDayTemplateLibrary(db);
+        const schemaVersion = await db.getFirstAsync<{ user_version: number }>('PRAGMA user_version');
+        if ((schemaVersion?.user_version ?? 0) < 2) {
+          await db.execAsync(`ALTER TABLE cloud_uploads ADD COLUMN target TEXT;
+            ALTER TABLE cloud_uploads ADD COLUMN conflict_sha TEXT;
+            PRAGMA user_version = 2;`);
+        }
       });
       return db;
     } catch (error) {
@@ -668,28 +684,85 @@ export function removeCalendarAssignment(date: string): Promise<void> {
   return access((db) => db.runAsync('DELETE FROM calendar_assignments WHERE date = ?', date).then(() => undefined));
 }
 
+export function getDailySteps(first: string, last = first) {
+  return access((db) => db.getAllAsync<DailySteps>('SELECT * FROM daily_steps WHERE date BETWEEN ? AND ? ORDER BY date', first, last));
+}
+
+export function counterEnabled() {
+  return access(async (db) => Boolean(await db.getFirstAsync("SELECT 1 FROM app_settings WHERE key = 'step-counter' AND value = 'true'")));
+}
+
+export function setCounterEnabled(enabled: boolean) {
+  return access(async (db) => {
+    await db.runAsync("INSERT OR REPLACE INTO app_settings VALUES ('step-counter', ?)", JSON.stringify(enabled));
+  });
+}
+
+export function saveDailySteps(changes: Array<{ date: string; change: StepChange }>) {
+  return access((db) => db.withTransactionAsync(async () => {
+    const now = new Date();
+    const target = uploadTarget(await readDashboardSetting(db, 'dashboard-source', DEFAULT_DASHBOARD_SOURCE));
+    for (const { date, change } of changes) {
+      const previous = await db.getFirstAsync<DailySteps>('SELECT * FROM daily_steps WHERE date = ?', date);
+      const row = changeSteps(date, previous, change, now);
+      if (!row || previous && (Object.keys(row) as Array<keyof DailySteps>).every((key) => row[key] === previous[key])) continue;
+      await db.runAsync(`INSERT OR REPLACE INTO daily_steps
+        (date, timezone, manual_steps, hc_steps, sensor_steps, counter_base, counter_last, counter_boot, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, date, row.timezone, row.manual_steps, row.hc_steps, row.sensor_steps,
+        row.counter_base, row.counter_last, row.counter_boot, row.updated_at);
+      const before = buildActivityLog(previous);
+      const log = buildActivityLog(row);
+      if (before?.source === log?.source && before?.steps === log?.steps) continue;
+      const id = `activity:${date}`;
+      if (!log) {
+        await db.runAsync('DELETE FROM cloud_uploads WHERE session_id = ?', id);
+        continue;
+      }
+      await db.runAsync(`INSERT INTO cloud_uploads (session_id, path, payload_hash, status, updated_at, target)
+        VALUES (?, ?, '', 'pending', ?, ?) ON CONFLICT(session_id) DO UPDATE SET
+        status = CASE WHEN status = 'conflict' THEN status ELSE 'pending' END,
+        target = coalesce(target, excluded.target), payload_hash = '', last_error = NULL, updated_at = excluded.updated_at`,
+        id, activityPath(date), row.updated_at, target);
+    }
+  }));
+}
+
 export function getCloudUpload(sessionId: string): Promise<CloudUploadRecord | null> {
   return access(async (db) => db.getFirstAsync<CloudUploadRecord>(
-    'SELECT session_id, path, payload_hash, status, remote_sha, attempts, last_error, updated_at FROM cloud_uploads WHERE session_id = ?', sessionId,
+    'SELECT * FROM cloud_uploads WHERE session_id = ?', sessionId,
   ));
 }
 
 export function listCloudUploads(status?: CloudUploadStatus): Promise<CloudUploadRecord[]> {
   return access(async (db) => status
-    ? db.getAllAsync<CloudUploadRecord>('SELECT session_id, path, payload_hash, status, remote_sha, attempts, last_error, updated_at FROM cloud_uploads WHERE status = ? ORDER BY updated_at DESC', status)
-    : db.getAllAsync<CloudUploadRecord>('SELECT session_id, path, payload_hash, status, remote_sha, attempts, last_error, updated_at FROM cloud_uploads ORDER BY updated_at DESC'));
+    ? db.getAllAsync<CloudUploadRecord>("SELECT * FROM cloud_uploads WHERE session_id NOT LIKE 'activity:%' AND status = ? ORDER BY updated_at DESC", status)
+    : db.getAllAsync<CloudUploadRecord>("SELECT * FROM cloud_uploads WHERE session_id NOT LIKE 'activity:%' ORDER BY updated_at DESC"));
 }
 
-export function saveCloudUpload(record: CloudUploadRecord): Promise<void> {
-  return access((db) => db.runAsync(
-    `INSERT INTO cloud_uploads (session_id, path, payload_hash, status, remote_sha, attempts, last_error, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT(session_id) DO UPDATE SET path = excluded.path, payload_hash = excluded.payload_hash,
-       status = excluded.status, remote_sha = excluded.remote_sha, attempts = excluded.attempts,
-       last_error = excluded.last_error, updated_at = excluded.updated_at`,
-    record.session_id, record.path, record.payload_hash, record.status, record.remote_sha,
-    record.attempts, record.last_error, record.updated_at,
-  ).then(() => undefined));
+export function listQueuedUploads() {
+  return access((db) => db.getAllAsync<CloudUploadRecord>(
+    "SELECT * FROM cloud_uploads WHERE status IN ('pending', 'failed') ORDER BY attempts, updated_at DESC"));
+}
+
+export function saveCloudUpload(record: CloudUploadRecord, expectedActivity?: { steps: number; source: string; updated_at: string }): Promise<void> {
+  return access(async (db) => {
+    if (expectedActivity) {
+      const latest = buildActivityLog(await db.getFirstAsync<DailySteps>('SELECT * FROM daily_steps WHERE date = ?', record.session_id.slice(9)));
+      if (!latest) return;
+      if (latest.updated_at !== expectedActivity.updated_at || latest.steps !== expectedActivity.steps || latest.source !== expectedActivity.source) {
+        record = { ...record, status: 'pending', payload_hash: '', last_error: '本地步数已修改，等待重新上传' };
+      }
+    }
+    await db.runAsync(
+      `INSERT INTO cloud_uploads (session_id, path, payload_hash, status, remote_sha, attempts, last_error, updated_at, target, conflict_sha)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(session_id) DO UPDATE SET path = excluded.path, payload_hash = excluded.payload_hash,
+         status = excluded.status, remote_sha = excluded.remote_sha, attempts = excluded.attempts,
+         last_error = excluded.last_error, updated_at = excluded.updated_at, target = excluded.target, conflict_sha = excluded.conflict_sha`,
+      record.session_id, record.path, record.payload_hash, record.status, record.remote_sha,
+      record.attempts, record.last_error, record.updated_at, record.target ?? null, record.conflict_sha ?? null,
+    );
+  });
 }
 
 function serializeSession(session: WorkoutSession): string {

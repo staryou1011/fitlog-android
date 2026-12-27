@@ -6,6 +6,10 @@ node_modules/
 dist/
 web-build/
 android/
+!/modules/fitlog-steps/android/
+/modules/fitlog-steps/android/*
+!/modules/fitlog-steps/android/build.gradle
+!/modules/fitlog-steps/android/src/
 ios/
 *.jks
 *.keystore

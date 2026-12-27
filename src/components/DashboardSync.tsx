@@ -16,7 +16,8 @@ export function SyncFeedback() {
 }
 
 export function SyncTime() {
-  const { info } = useDashboardFeed();
+  const { info, badge } = useDashboardFeed();
+  if (badge) return <Badge tone={/失败|离线|待传/.test(badge) ? 'warning' : 'accent'}>{badge}</Badge>;
   const time = info?.lastSyncedAt ? new Date(info.lastSyncedAt).toLocaleString('zh-CN', {
     month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false,
   }) : null;
@@ -62,8 +63,9 @@ export function DashboardSyncModal({ visible, onClose }: { visible: boolean; onC
   const disabled = busy || loading || Boolean(error);
 
   function editSource(fields: Partial<DashboardSource>) {
-    setSource((current) => ({ ...current, ...fields }));
-    if (!('autoSync' in fields)) {
+    const endpointChanged = !('autoSync' in fields || 'uploadActivity' in fields || 'autoUpload' in fields);
+    setSource((current) => ({ ...current, ...fields, ...(endpointChanged ? { uploadActivity: false, autoUpload: false } : {}) }));
+    if (endpointChanged) {
       setToken(undefined);
       setHasToken(false);
     }
@@ -119,11 +121,24 @@ export function DashboardSyncModal({ visible, onClose }: { visible: boolean; onC
             {hasToken && token === undefined && <Action icon="key-remove" disabled={disabled}
               onPress={() => setToken('')}>移除已保存令牌</Action>}
             <View style={ui.row}>
-              <Text style={[ui.text, ui.fill]}>打开应用时自动检查同步</Text>
-              <Switch accessibilityLabel="打开应用时自动检查同步" disabled={disabled} value={source.autoSync}
+              <Text style={[ui.text, ui.fill]}>打开或回到应用时自动同步</Text>
+              <Switch accessibilityLabel="打开或回到应用时自动同步" disabled={disabled} value={source.autoSync}
                 onValueChange={(autoSync) => editSource({ autoSync })}
                 trackColor={{ false: colors.highlight, true: colors.accentBorder }} thumbColor={source.autoSync ? colors.accent : colors.muted} />
             </View>
+            {source.mode === 'github' && <>
+              <View style={ui.row}>
+                <Text style={[ui.text, ui.fill]}>刷新时上传步数与待传训练</Text>
+                <Switch accessibilityLabel="刷新时上传步数与待传训练" value={!!source.uploadActivity} disabled={disabled}
+                  onValueChange={(uploadActivity) => editSource({ uploadActivity, autoUpload: false })} />
+              </View>
+              <Text style={ui.muted}>仅发往上方同一私有仓库和分支，需要 Contents: Read and write。包括已记录的每日步数、来源、日期和时间，不上传计步器的部分步数。仓库协作者可见。</Text>
+              {source.uploadActivity && source.autoSync && <View style={ui.row}>
+                <Text style={[ui.text, ui.fill]}>自动同步时也允许上传</Text>
+                <Switch accessibilityLabel="自动同步时也允许上传" value={!!source.autoUpload} disabled={disabled}
+                  onValueChange={(autoUpload) => editSource({ autoUpload })} />
+              </View>}
+            </>}
             <View style={ui.wrap}>
               <Action primary icon="sync" disabled={disabled} onPress={() => void save(true)}>测试并立即同步</Action>
               <Action icon="content-save-outline" disabled={disabled} onPress={() => void save(false)}>保存设置</Action>

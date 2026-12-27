@@ -86,7 +86,9 @@ const actualNutrition = shape({
     confidence: nullable(string), note: nullable(string),
   })) })),
 });
+const activity = { steps: nullable(integer), steps_source: nullable(nonempty), steps_updated_at: nullable(timestamp) };
 const energyBalance = shape({
+  ...activity,
   intake_kcal: numberOrNull, diet_complete: boolean, baseline_tdee_kcal: numberOrNull,
   strength_kcal: numberOrNull, cardio_kcal: numberOrNull, stairs_up_count: numberOrNull,
   stairs_down_count: numberOrNull, stairs_kcal: numberOrNull, estimated_tdee_kcal: numberOrNull,
@@ -108,7 +110,8 @@ const day = shape({
       fat_g: numberOrNull, is_complete: optional(boolean), note: nullable(string) })),
     meals: list(shape({ ...recipe, meal: nonempty, alt_swap: nullable(shape({ ...recipe, label: nonempty })) })),
   })),
-  energy_balance: nullable(energyBalance), actual_training: nullable(actualTraining), actual_nutrition: nullable(actualNutrition),
+  energy_balance: nullable(energyBalance), actual_activity: nullable(shape(activity)),
+  actual_training: nullable(actualTraining), actual_nutrition: nullable(actualNutrition),
 });
 
 export const MAX_FEED_SIZE = 5 * 1024 * 1024;

@@ -1,0 +1,5 @@
+{
+  "name": "fitlog-steps",
+  "platforms": ["android"],
+  "android": { "modules": ["expo.modules.fitlogsteps.FitLogStepsModule"] }
+}
