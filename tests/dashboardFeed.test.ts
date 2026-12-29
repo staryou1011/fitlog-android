@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import initSqlJs, { type Database, type SqlValue } from 'sql.js';
 import {
-  clearDashboardCache, createBlankDay, createSessionExercise, createWorkoutSession, deleteDayTemplate, getActiveWorkout,
+  clearDashboardCache, createBlankDay, createSessionExercise, createWorkoutSession, deleteDayTemplate, deletePlan, deleteWorkoutSession, getActiveWorkout,
   getDashboardCalendarWorkouts, getDashboardDays, getDashboardDayWorkouts, getDailySteps, getCloudUpload,
   listCloudUploads, saveCloudUpload, saveDailySteps,
   getCalendarAssignment, getDashboardSyncInfo, getWorkoutSession, initializeDatabase, listDayTemplates, listPlans,
@@ -106,6 +106,15 @@ describe('dashboard-feed.v1 schema', () => {
     const minimal = { ...sample, coach_note: null, days: { [date]: { date, nutrition: null } } };
     expect(parseDashboardFeed(JSON.stringify(minimal))).toEqual(minimal);
     expect(parseDashboardFeed(JSON.stringify({ ...sample, days: {} })).days).toEqual({});
+  });
+
+  test('accepts an explicitly empty synced plan and forward-compatible plan metadata', () => {
+    const withNull = { ...sample, synced_plan: null, synced_plan_version: null };
+    expect(parseDashboardFeed(JSON.stringify(withNull))).toMatchObject({ synced_plan: null, synced_plan_version: null });
+    const withExtension = { ...sample, synced_plan: { ...DEFAULT_PLAN, future_metadata: { revision: 1 } } };
+    expect(parseDashboardFeed(JSON.stringify(withExtension)).synced_plan?.plan_id).toBe(DEFAULT_PLAN.plan_id);
+    expect(() => parseDashboardFeed(JSON.stringify({ ...sample, synced_plan: { ...DEFAULT_PLAN, days: [] } })))
+      .toThrow('workout-plan.v1');
   });
 
   test.each([
@@ -497,5 +506,149 @@ describe('SQLite dashboard cache and upgrade', () => {
     await expect(readConfiguredGitHubToken()).resolves.toBeNull();
     await configureDashboard({ mode: 'github', repo: 'owner/repo', branch: 'main', path: 'dashboard-feed.json', url: '', autoSync: true }, token);
     await expect(readConfiguredGitHubToken()).resolves.toBe(token);
+  });
+
+  test('syncs a feed plan into the local library, binds matching dates, and preserves an active draft', async () => {
+    const priorActive = await getActiveWorkout();
+    if (priorActive) await deleteWorkoutSession(priorActive.session_id);
+    const planId = `feed-plan-${randomUUID()}`;
+    const plan = { ...DEFAULT_PLAN, plan_id: planId, created_at: '2024-02-29T09:25:00Z' };
+    const planDay = plan.days[0];
+    const synced = {
+      ...sample,
+      synced_plan: plan,
+      synced_plan_version: '2024-02-29.1',
+      days: { [date]: { date, training: { day_id: planDay.day_id, day_type: planDay.day_type, title: planDay.title, exercises: [] } } },
+    } satisfies DashboardFeedV1;
+
+    await saveDashboardFeed(synced, {});
+    const template = (await listDayTemplates()).find((item) => item.template_id === `plan:${planId}:${planDay.day_id}`)!;
+    expect(template.day.exercises[0].working_sets[0].target_weight_kg).toBe(planDay.exercises[0].working_sets[0].target_weight_kg);
+    const context = await getDashboardDayWorkouts(date, planDay.day_id, false);
+    expect(context.assignment).toMatchObject({ source: 'feed', template_id: template.template_id });
+    expect(context.planned?.day.exercises[0].working_sets[0].target_weight_kg)
+      .toBe(planDay.exercises[0].working_sets[0].target_weight_kg);
+
+    const draft = await startWorkout(context.planned!.planId, context.planned!.day.day_id, date);
+    draft.exercises[0].sets[0].log.actual_weight_kg = 42;
+    await saveWorkoutSession(draft);
+    const assignmentBefore = await getCalendarAssignment(date);
+    await saveDashboardFeed(synced, {});
+    expect(await getActiveWorkout()).toEqual(draft);
+    expect(await getCalendarAssignment(date)).toEqual(assignmentBefore);
+    await deleteWorkoutSession(draft.session_id);
+  });
+
+  test('keeps a manually edited synced template and manual calendar override across plan updates', async () => {
+    const planId = `feed-plan-${randomUUID()}`;
+    const plan = { ...DEFAULT_PLAN, plan_id: planId, created_at: '2024-02-29T09:25:00Z' };
+    const planDay = plan.days[0];
+    const feed = {
+      ...sample,
+      synced_plan: plan,
+      synced_plan_version: 'v1',
+      days: { [previous]: { date: previous, training: { template_day_id: planDay.day_id, day_type: planDay.day_type, title: planDay.title, exercises: [] } } },
+    } satisfies DashboardFeedV1;
+    await saveDashboardFeed(feed, {});
+    const templateId = `plan:${planId}:${planDay.day_id}`;
+    const template = (await listDayTemplates()).find((item) => item.template_id === templateId)!;
+    await saveDayTemplate({ ...template, name: '用户手动模板', day: { ...template.day, title: '用户手动标题' } });
+    const manualTemplate = (await listDayTemplates()).find((item) => item.template_id !== templateId)!;
+    await setCalendarAssignment(previous, 'template', manualTemplate.template_id);
+    const updated = {
+      ...feed,
+      synced_plan_version: 'v2',
+      synced_plan: { ...plan, days: [{ ...planDay, title: '云端新标题' }, ...plan.days.slice(1)] },
+    } satisfies DashboardFeedV1;
+    await saveDashboardFeed(updated, {});
+    expect((await listDayTemplates()).find((item) => item.template_id === templateId)?.name).toBe('用户手动模板');
+    expect(await getCalendarAssignment(previous)).toMatchObject({ source: 'manual', template_id: manualTemplate.template_id });
+  });
+
+  test('preserves plan-day and exercise edits when a newer synced version arrives', async () => {
+    const planId = `feed-plan-${randomUUID()}`;
+    const plan = { ...DEFAULT_PLAN, plan_id: planId, created_at: '2024-02-29T09:25:00Z' };
+    const day = plan.days[0];
+    const feed = {
+      ...sample, synced_plan: plan, synced_plan_version: 'v1',
+      days: { [date]: { date, training: { day_id: day.day_id, day_type: day.day_type, title: day.title, exercises: [] } } },
+    } satisfies DashboardFeedV1;
+    await saveDashboardFeed(feed, {});
+    const stored = (await listPlans()).find((item) => item.plan.plan_id === planId)!;
+    const localDay = { ...stored.plan.days[0], title: '本地修改的日名称' };
+    const localExercise = { ...localDay.exercises[0], name: '本地修改的动作', working_sets: localDay.exercises[0].working_sets.map((set, index) => index === 0 ? { ...set, target_weight_kg: 99 } : set) };
+    mockSqlite.run('UPDATE plan_days SET body = ? WHERE plan_id = ? AND day_id = ?', [JSON.stringify({ ...localDay, exercises: undefined }), planId, day.day_id]);
+    mockSqlite.run('UPDATE plan_exercises SET body = ? WHERE plan_id = ? AND day_id = ? AND position = ?', [JSON.stringify(localExercise), planId, day.day_id, localExercise.order]);
+    const updated = {
+      ...feed, synced_plan_version: 'v2',
+      synced_plan: { ...plan, days: [{ ...day, title: '云端新名称' }, ...plan.days.slice(1)] },
+    } satisfies DashboardFeedV1;
+    await saveDashboardFeed(updated, {});
+    const preserved = (await listPlans()).find((item) => item.plan.plan_id === planId)!;
+    expect(preserved.plan.days[0].title).toBe('本地修改的日名称');
+    expect(preserved.plan.days[0].exercises[0].name).toBe('本地修改的动作');
+    expect(preserved.plan.days[0].exercises[0].working_sets[0].target_weight_kg).toBe(99);
+  });
+
+  test('matches a completed feed-calendar session through the synthetic snapshot day id', async () => {
+    const priorActive = await getActiveWorkout();
+    if (priorActive) await deleteWorkoutSession(priorActive.session_id);
+    const planId = `feed-plan-${randomUUID()}`;
+    const plan = { ...DEFAULT_PLAN, plan_id: planId, created_at: '2024-02-29T09:25:00Z' };
+    const day = plan.days[0];
+    const feed = {
+      ...sample, synced_plan: plan, synced_plan_version: 'v1',
+      days: { [date]: { date, training: { day_id: plan.days[1].day_id, template_day_id: day.day_id, day_type: day.day_type, title: day.title, exercises: [] } } },
+    } satisfies DashboardFeedV1;
+    await saveDashboardFeed(feed, {});
+    const context = await getDashboardDayWorkouts(date, day.day_id, false);
+    expect(context.planned?.day.title).toBe(day.title);
+    expect(context.assignment?.template_id).toBe(`plan:${planId}:${day.day_id}`);
+    const session = await startWorkout(context.planned!.planId, context.planned!.day.day_id, date);
+    session.ended_at = '2024-02-29T10:00:00Z';
+    await saveWorkoutSession(session);
+    const merged = mergeDashboardTraining(feed.days[date].training, await getDashboardDayWorkouts(date, day.day_id, false));
+    expect(merged.status).toBe('completed');
+    expect(merged.session?.session_id).toBe(session.session_id);
+    await deleteWorkoutSession(session.session_id);
+  });
+
+  test('removes stale feed assignments for rest or empty feeds and when clearing cache', async () => {
+    const planId = `feed-plan-${randomUUID()}`;
+    const plan = { ...DEFAULT_PLAN, plan_id: planId, created_at: '2024-02-29T09:25:00Z' };
+    const day = plan.days[0];
+    const feed = {
+      ...sample, synced_plan: plan, synced_plan_version: 'v1',
+      days: { [date]: { date, training: { day_id: day.day_id, day_type: day.day_type, title: day.title, exercises: [] } } },
+    } satisfies DashboardFeedV1;
+    await saveDashboardFeed(feed, {});
+    expect(await getCalendarAssignment(date)).toMatchObject({ source: 'feed' });
+    await saveDashboardFeed({ ...feed, synced_plan: null, days: { [date]: { date, training: null } } }, {});
+    expect(await getCalendarAssignment(date)).toBeNull();
+    await saveDashboardFeed(feed, {});
+    expect(await getCalendarAssignment(date)).toMatchObject({ source: 'feed' });
+    await clearDashboardCache();
+    expect(await getCalendarAssignment(date)).toBeNull();
+    const manualTemplate = (await listDayTemplates())[0];
+    await setCalendarAssignment(previous, 'template', manualTemplate.template_id);
+    await clearDashboardCache();
+    expect(await getCalendarAssignment(previous)).toMatchObject({ source: 'manual' });
+    await removeCalendarAssignment(previous);
+  });
+
+  test('does not resurrect a deleted synced plan on the same version', async () => {
+    const planId = `feed-plan-${randomUUID()}`;
+    const plan = { ...DEFAULT_PLAN, plan_id: planId, created_at: '2024-02-29T09:25:00Z' };
+    const day = plan.days[0];
+    const feed = {
+      ...sample, synced_plan: plan, synced_plan_version: 'v1',
+      days: { [date]: { date, training: { day_id: day.day_id, day_type: day.day_type, title: day.title, exercises: [] } } },
+    } satisfies DashboardFeedV1;
+    await saveDashboardFeed(feed, {});
+    await deletePlan(planId);
+    expect((await listPlans()).some((item) => item.plan.plan_id === planId)).toBe(false);
+    await saveDashboardFeed(feed, {});
+    expect((await listPlans()).some((item) => item.plan.plan_id === planId)).toBe(false);
+    expect(await getCalendarAssignment(date)).toBeNull();
   });
 });

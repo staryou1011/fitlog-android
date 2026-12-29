@@ -359,6 +359,176 @@ async function ensureDayTemplateLibrary(db: SQLiteDatabase) {
   }
 }
 
+type SyncedPlanState = {
+  plan_id: string;
+  version: string | null;
+  fingerprint: string;
+  deleted?: boolean;
+};
+
+function syncedPlanStateKey(planId: string) {
+  return `dashboard-synced-plan:${planId}`;
+}
+
+function syncedPlanFullKey(planId: string) {
+  return `dashboard-synced-plan-full:${planId}`;
+}
+
+function syncedTemplateBodyKey(templateId: string) {
+  return `dashboard-synced-template:${templateId}`;
+}
+
+function fingerprint(value: string) {
+  let hash = 2166136261;
+  for (let index = 0; index < value.length; index += 1) {
+    hash ^= value.charCodeAt(index);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0).toString(16).padStart(8, '0');
+}
+
+async function readAppSetting(db: SQLiteDatabase, key: string) {
+  return (await db.getFirstAsync<{ value: string }>('SELECT value FROM app_settings WHERE key = ?', key))?.value ?? null;
+}
+
+async function writeAppSetting(db: SQLiteDatabase, key: string, value: string) {
+  await db.runAsync('INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)', key, value);
+}
+
+function syncedTemplateId(planId: string, dayId: string) {
+  return `plan:${planId}:${dayId}`;
+}
+
+async function writeSyncedTemplate(db: SQLiteDatabase, plan: WorkoutPlanV1, day: PlanDay) {
+  const templateId = syncedTemplateId(plan.plan_id, day.day_id);
+  const body = JSON.stringify(day);
+  const baseline = await readAppSetting(db, syncedTemplateBodyKey(templateId));
+  const existing = await db.getFirstAsync<{
+    name: string; body: string; deleted_at: string | null;
+  }>('SELECT name, body, deleted_at FROM day_templates WHERE template_id = ?', templateId);
+  const name = day.title || plan.name?.trim() || plan.plan_id;
+  if (existing && (existing.deleted_at || !baseline || baseline !== `${existing.name}\n${existing.body}`)) return;
+  const now = new Date().toISOString();
+  await db.runAsync(
+    `INSERT INTO day_templates
+      (template_id, name, source_plan_id, source_day_id, day_type, body, is_builtin, created_at, updated_at, deleted_at)
+     VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, NULL)
+     ON CONFLICT(template_id) DO UPDATE SET name = excluded.name, source_plan_id = excluded.source_plan_id,
+       source_day_id = excluded.source_day_id, day_type = excluded.day_type, body = excluded.body,
+       updated_at = excluded.updated_at, deleted_at = NULL`,
+    templateId, name, plan.plan_id, day.day_id, day.day_type, body, existing ? now : new Date(plan.created_at).toISOString(), now,
+  );
+  await db.runAsync('DELETE FROM day_template_exercises WHERE template_id = ?', templateId);
+  for (const [position, exercise] of day.exercises.entries()) {
+    await db.runAsync(
+      'INSERT INTO day_template_exercises (template_id, position, exercise_id, body) VALUES (?, ?, ?, ?)',
+      templateId, position, exercise.exercise_id, JSON.stringify(exercise),
+    );
+  }
+  await writeAppSetting(db, syncedTemplateBodyKey(templateId), `${name}\n${body}`);
+}
+
+async function syncSyncedPlan(db: SQLiteDatabase, feed: DashboardFeed): Promise<string | null> {
+  const source = feed.synced_plan;
+  if (!source) return null;
+  const sourceBody = JSON.stringify(source);
+  const sourceFingerprint = fingerprint(sourceBody);
+  const stateText = await readAppSetting(db, syncedPlanStateKey(source.plan_id));
+  let state: SyncedPlanState | null = null;
+  try { state = stateText ? JSON.parse(stateText) as SyncedPlanState : null; } catch { state = null; }
+  const incomingVersion = feed.synced_plan_version ?? null;
+  const versionMatches = Boolean(state && (incomingVersion !== null
+    ? state.version === incomingVersion
+    : state.version === null && state.fingerprint === sourceFingerprint));
+  let storedPlanId = state?.plan_id;
+  const existingSource = await db.getFirstAsync<{ body: string }>('SELECT body FROM plans WHERE plan_id = ?', source.plan_id);
+  if (!storedPlanId) {
+    storedPlanId = existingSource ? `synced:${source.plan_id}` : source.plan_id;
+    if (await db.getFirstAsync('SELECT 1 FROM plans WHERE plan_id = ?', storedPlanId)) {
+      storedPlanId = `synced:${source.plan_id}:${sourceFingerprint}`;
+    }
+  }
+  let stored = await db.getFirstAsync<{ body: string }>('SELECT body FROM plans WHERE plan_id = ?', storedPlanId);
+  if (state && !stored && !versionMatches) {
+    storedPlanId = `synced:${source.plan_id}:${sourceFingerprint}`;
+    if (await db.getFirstAsync('SELECT 1 FROM plans WHERE plan_id = ?', storedPlanId)) {
+      storedPlanId = `synced:${source.plan_id}:${sourceFingerprint}:${Date.now().toString(36)}`;
+    }
+    stored = null;
+  }
+  if (state && versionMatches && (!stored || state.deleted)) return null;
+  const sameVersion = Boolean(state && !state.deleted && versionMatches && stored);
+  if (!sameVersion) {
+    const localPlan = stored ? (await readPlans(db, storedPlanId))[0]?.plan : null;
+    const previousPlan = await readAppSetting(db, syncedPlanFullKey(storedPlanId));
+    const changedByUser = Boolean(localPlan && (!previousPlan || previousPlan !== fingerprint(JSON.stringify(localPlan))));
+    if (changedByUser) {
+      storedPlanId = `synced:${source.plan_id}:${sourceFingerprint}`;
+      if (await db.getFirstAsync('SELECT 1 FROM plans WHERE plan_id = ?', storedPlanId)) {
+        storedPlanId = `synced:${source.plan_id}:${sourceFingerprint}:${Date.now().toString(36)}`;
+      }
+    }
+    const plan = { ...source, plan_id: storedPlanId };
+    await writePlan(db, plan, false);
+    for (const day of plan.days) await writeSyncedTemplate(db, plan, day);
+    await writeAppSetting(db, syncedPlanFullKey(storedPlanId), fingerprint(JSON.stringify(plan)));
+    await writeAppSetting(db, syncedPlanStateKey(source.plan_id), JSON.stringify({
+      plan_id: storedPlanId, version: feed.synced_plan_version ?? null, fingerprint: sourceFingerprint,
+      deleted: false,
+    } satisfies SyncedPlanState));
+  } else {
+    storedPlanId = state!.plan_id;
+  }
+  return storedPlanId;
+}
+
+async function syncFeedCalendarAssignments(db: SQLiteDatabase, feed: DashboardFeed, storedPlanId: string | null) {
+  const plan = storedPlanId && feed.synced_plan ? { ...feed.synced_plan, plan_id: storedPlanId } : null;
+  const syncedId = storedPlanId ?? '';
+  const templates = plan ? new Map(plan.days.map((day) => [syncedTemplateId(syncedId, day.day_id), day])) : null;
+  if (plan && templates) for (const day of plan.days) templates.set(`plan:${feed.synced_plan!.plan_id}:${day.day_id}`, day);
+  const byDayId = plan ? new Map(plan.days.map((day) => [day.day_id, day])) : null;
+  for (const [date, entry] of Object.entries(feed.days)) {
+    const current = await db.getFirstAsync<{
+      assignment_type: CalendarAssignmentType; template_id: string | null; day_snapshot: string | null; source: CalendarAssignmentSource;
+    }>('SELECT assignment_type, template_id, day_snapshot, source FROM calendar_assignments WHERE date = ?', date);
+    if (current?.source === 'manual') continue;
+    const training = entry.training;
+    if (!plan || !byDayId || !templates || !training || training.status === 'rest') {
+      if (current?.source === 'feed') await db.runAsync('DELETE FROM calendar_assignments WHERE date = ?', date);
+      continue;
+    }
+    const day = (training.template_day_id ? byDayId.get(training.template_day_id) : undefined)
+      ?? (training.day_id ? byDayId.get(training.day_id) : undefined)
+      ?? (training.template_day_id ? templates.get(training.template_day_id) : undefined)
+      ?? (training.day_id ? templates.get(training.day_id) : undefined);
+    if (!day || day.day_type === '休') {
+      if (current?.source === 'feed') await db.runAsync('DELETE FROM calendar_assignments WHERE date = ?', date);
+      continue;
+    }
+    const templateId = syncedTemplateId(syncedId, day.day_id);
+    const template = await db.getFirstAsync<{ body: string; deleted_at: string | null }>(
+      'SELECT body, deleted_at FROM day_templates WHERE template_id = ?', templateId,
+    );
+    if (!template || template.deleted_at) {
+      if (current?.source === 'feed') await db.runAsync('DELETE FROM calendar_assignments WHERE date = ?', date);
+      continue;
+    }
+    const templateDay = JSON.parse(template.body) as PlanDay;
+    const snapshot = JSON.stringify({ ...templateDay, day_id: `${templateId}:${date}` });
+    if (current?.assignment_type === 'template' && current.template_id === templateId && current.day_snapshot === snapshot && current.source === 'feed') continue;
+    const now = new Date().toISOString();
+    await db.runAsync(
+      `INSERT INTO calendar_assignments (date, assignment_type, template_id, day_snapshot, source, updated_at)
+       VALUES (?, 'template', ?, ?, 'feed', ?)
+       ON CONFLICT(date) DO UPDATE SET assignment_type = excluded.assignment_type,
+         template_id = excluded.template_id, day_snapshot = excluded.day_snapshot,
+         source = excluded.source, updated_at = excluded.updated_at`,
+      date, templateId, snapshot, now,
+    );
+  }
+}
+
 let dbPromise: Promise<SQLiteDatabase> | undefined;
 let queue: Promise<unknown> = Promise.resolve();
 
@@ -487,6 +657,18 @@ export function deletePlan(planId: string): Promise<void> {
     );
     if (!fallback && activeId === planId) throw new Error('请至少保留一份训练计划');
     await db.runAsync('DELETE FROM plans WHERE plan_id = ?', planId);
+    const states = await db.getAllAsync<{ key: string; value: string }>(
+      "SELECT key, value FROM app_settings WHERE key LIKE 'dashboard-synced-plan:%'",
+    );
+    for (const stateRow of states) {
+      try {
+        const state = JSON.parse(stateRow.value) as SyncedPlanState;
+        if (state.plan_id === planId) {
+          await writeAppSetting(db, stateRow.key, JSON.stringify({ ...state, deleted: true } satisfies SyncedPlanState));
+          await db.runAsync("DELETE FROM calendar_assignments WHERE source = 'feed' AND template_id LIKE ?", `plan:${planId}:%`);
+        }
+      } catch { /* Ignore unrelated settings. */ }
+    }
     if (activeId === planId && fallback) await selectPlan(db, fallback.plan_id);
   }));
 }
@@ -591,6 +773,7 @@ export function deleteDayTemplate(templateId: string): Promise<void> {
     if (row?.is_builtin) throw new Error('预置日计划不能删除，请先复制后编辑');
     const now = new Date().toISOString();
     await db.runAsync('UPDATE day_templates SET deleted_at = ?, updated_at = ? WHERE template_id = ?', now, now, templateId);
+    await db.runAsync("DELETE FROM calendar_assignments WHERE source = 'feed' AND template_id = ?", templateId);
   }));
 }
 
@@ -1138,6 +1321,8 @@ export function getDashboardSyncInfo() {
 export function saveDashboardFeed(feed: DashboardFeed | null, patch: Partial<DashboardSyncState>) {
   return access((db) => db.withTransactionAsync(async () => {
     if (feed) {
+      const syncedPlanId = await syncSyncedPlan(db, feed);
+      await syncFeedCalendarAssignments(db, feed, syncedPlanId);
       for (const entry of Object.values(feed.days)) {
         await db.runAsync(
           `INSERT INTO dashboard_days (date, body) VALUES (?, ?)
@@ -1170,6 +1355,7 @@ export function saveDashboardFeed(feed: DashboardFeed | null, patch: Partial<Das
 export function clearDashboardCache() {
   return access((db) => db.withTransactionAsync(async () => {
     await db.runAsync('DELETE FROM dashboard_days');
+    await db.runAsync("DELETE FROM calendar_assignments WHERE source = 'feed'");
     await updateDashboardState(db, { ...defaultDashboardState, preview: false });
   }));
 }
@@ -1215,7 +1401,7 @@ export function getDashboardDayWorkouts(date: string, dayId: string | null, useN
     const assignment = assignmentRow ? mapCalendarAssignment({ date, ...assignmentRow }) : null;
     let planId = await readActivePlanId(db);
     let day: PlanDay | undefined;
-    if (assignment?.source === 'manual') {
+    if (assignment?.source === 'manual' || assignment?.source === 'feed') {
       if (assignment.assignment_type === 'template' && assignment.day_snapshot) {
         day = assignment.day_snapshot;
         planId = assignment.template_id ? `calendar:${assignment.template_id}` : undefined;

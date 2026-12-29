@@ -47,9 +47,12 @@ function fromSession(session: WorkoutSession): DashboardTraining {
 type WorkoutContext = Awaited<ReturnType<typeof getDashboardDayWorkouts>>;
 
 export function mergeDashboardTraining(feed: DashboardTraining | null | undefined, { sessions, planned, assignment }: WorkoutContext) {
+  const sessionIds = [feed?.template_day_id, feed?.day_id, planned?.day.day_id, assignment?.day_snapshot?.day_id]
+    .filter((value): value is string => Boolean(value));
   const session = feed
-    ? sessions.find((item) => feed.day_id ? item.day_id === feed.day_id
-      : feed.day_type !== '休' && item.day_type === feed.day_type)
+    ? sessions.find((item) => sessionIds.includes(item.day_id)
+      || sessionIds.some((id) => item.day_id.endsWith(`:${id}:${item.date}`)))
+      ?? (sessionIds.length ? undefined : sessions.find((item) => feed.day_type !== '休' && item.day_type === feed.day_type))
     : sessions[0];
   const manual = assignment?.source === 'manual';
   const training = manual

@@ -382,7 +382,9 @@ export default function DashboardBoard() {
       const days = await getDashboardDays(date);
       const preview = info?.preview ? previewEntries(today) : [];
       const selectedEntry = (info?.preview ? preview.find((item) => item.date === date) : days[0]) as DailyDashboardEntry | undefined;
-      const workoutContext = await getDashboardDayWorkouts(date, selectedEntry?.training?.day_id ?? null, date === today);
+      const workoutContext = await getDashboardDayWorkouts(
+        date, selectedEntry?.training?.template_day_id ?? selectedEntry?.training?.day_id ?? null, date === today,
+      );
       const localActive = await getActiveWorkout();
       loadedDate.current = date;
       setEntry(selectedEntry);

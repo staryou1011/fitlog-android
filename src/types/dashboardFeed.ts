@@ -1,3 +1,5 @@
+import type { WorkoutPlanV1 } from './workout';
+
 export interface NutritionTotals {
   kcal: number;
   protein_g: number;
@@ -42,6 +44,7 @@ export interface DashboardExercise {
 export interface DashboardTraining {
   round?: number | null;
   day_id?: string | null;
+  template_day_id?: string | null;
   day_type: string;
   title: string;
   subtitle?: string | null;
@@ -271,6 +274,8 @@ export interface DashboardFeedV1 {
   timezone?: string;
   coach_note?: string | null;
   period_summary?: DashboardPeriod | null;
+  synced_plan?: WorkoutPlanV1 | null;
+  synced_plan_version?: string | null;
   days: Record<string, DailyDashboardEntry>;
 }
 

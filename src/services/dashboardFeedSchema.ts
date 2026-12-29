@@ -1,5 +1,6 @@
 import type { DailyDashboardEntry, DashboardFeed } from '../types/dashboardFeed';
 import { isDashboardDate } from './dashboardDates';
+import { parseWorkoutPlan } from './planImport';
 
 type Check = (value: unknown, path: string) => void;
 
@@ -54,6 +55,51 @@ const oneOf = (values: readonly string[]): Check => (value, path) => {
   if (typeof value !== 'string' || !values.includes(value)) invalid(path, values.join(' / '));
 };
 
+const workoutPlan: Check = (value, path) => {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) invalid(path, 'workout-plan.v1 完整对象');
+  try {
+    parseWorkoutPlan(JSON.stringify(sanitizeSyncedPlan(value)));
+  } catch (error) {
+    const detail = error instanceof Error && error.message ? `（${error.message}）` : '';
+    invalid(path, `workout-plan.v1 有效训练计划${detail}`);
+  }
+};
+
+const planKeys = new Set(['schema_version', 'plan_id', 'created_at', 'created_by', 'name', 'round', 'cycle_note', 'days']);
+const dayKeys = new Set(['day_id', 'round', 'day_type', 'title', 'bench_grip', 'pull_priority', 'coach_notes', 'exercises']);
+const exerciseKeys = new Set(['order', 'exercise_id', 'name', 'optional', 'grip', 'mode', 'load_basis', 'load_type', 'cues', 'last_summary', 'recommended_rest_sec', 'recommended_rest_range_sec', 'alternatives', 'warmup_sets', 'working_sets']);
+const setKeys = new Set(['set_index', 'target_weight_kg', 'target_reps', 'target_reps_range', 'target_rir', 'recommended_rest_sec', 'note']);
+const alternativeKeys = new Set(['exercise_id', 'name', 'load_basis', 'load_type', 'target_sets', 'target_reps_range', 'recommended_rest_sec', 'reason']);
+
+function copyKnown(value: unknown, keys: Set<string>): Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return value as Record<string, unknown>;
+  return Object.fromEntries(Object.entries(value).filter(([key]) => keys.has(key)));
+}
+
+function sanitizeSyncedPlan(value: unknown) {
+  const plan = copyKnown(value, planKeys);
+  if (Array.isArray(plan.days)) {
+    plan.days = plan.days.map((rawDay) => {
+      const day = copyKnown(rawDay, dayKeys);
+      if (Array.isArray(day.exercises)) {
+        day.exercises = day.exercises.map((rawExercise) => {
+          const exercise = copyKnown(rawExercise, exerciseKeys);
+          for (const key of ['warmup_sets', 'working_sets']) {
+            const sets = exercise[key];
+            if (Array.isArray(sets)) exercise[key] = sets.map((set: unknown) => copyKnown(set, setKeys));
+          }
+          if (Array.isArray(exercise.alternatives)) {
+            exercise.alternatives = exercise.alternatives.map((alternative) => copyKnown(alternative, alternativeKeys));
+          }
+          return exercise;
+        });
+      }
+      return day;
+    });
+  }
+  return plan;
+}
+
 const macros = { kcal: number, protein_g: number, carbs_g: number, fat_g: number };
 const nullableMacros = { kcal: numberOrNull, protein_g: numberOrNull, carbs_g: numberOrNull, fat_g: numberOrNull };
 const recipe = {
@@ -98,7 +144,7 @@ const energyBalance = shape({
 });
 const day = shape({
   training: nullable(shape({
-    round: nullable(integer), day_id: nullable(nonempty), day_type: nonempty, title: nonempty,
+    round: nullable(integer), day_id: nullable(nonempty), template_day_id: nullable(nonempty), day_type: nonempty, title: nonempty,
     subtitle: nullable(string), status: nullable(oneOf(['planned', 'completed', 'rest'])), summary_text: nullable(string),
     exercises: list(shape({ exercise_id: nullable(nonempty), name: nonempty, sets_summary: nonempty,
       rest_sec: nullable(integer), note: nullable(string) })),
@@ -142,6 +188,7 @@ export function validateDashboardFeed(value: unknown): DashboardFeed {
   if (revision !== 1 && revision !== 2 && revision !== 3) throw new Error('面板 feed_revision 暂不受支持');
   shape({
     feed_id: nonempty, generated_at: timestamp, timezone: optional(nonempty), coach_note: nullable(string),
+    synced_plan: nullable(workoutPlan), synced_plan_version: nullable(string),
     period_summary: nullable(shape({ label: nonempty, target_kcal: number, estimated_deficit_text: optional(string),
       avg_kcal: number, avg_protein_g: number, avg_carbs_g: number, avg_fat_g: number,
       inventory_clear_items: optional(list(shape({ name: nonempty, qty: nonempty }))),
