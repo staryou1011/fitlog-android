@@ -311,6 +311,7 @@ export interface DashboardSource {
 export interface DashboardSyncState {
   preview: boolean;
   lastSyncedAt: string | null;
+  feedGeneratedAt: string | null;
   etag: string | null;
   error: string | null;
   coachNote: string | null;

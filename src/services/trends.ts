@@ -78,31 +78,59 @@ function deriveFeedExerciseTrends(days: DailyDashboardEntry[]): ExerciseTrendSer
 
 const workbookDayKey = (date: string) => `date:${date}|workbook`;
 
-export function pointKey(point: Pick<ExerciseTrendPoint, 'session_id' | 'date' | 'source'>) {
-  if (point.source !== 'local' && (!point.session_id || point.session_id.startsWith('workbook-'))) {
-    return workbookDayKey(point.date);
-  }
+function workbookSessionId(point: ExerciseTrendPoint) {
+  return point.source !== 'local' && point.session_id && !point.session_id.startsWith('workbook-')
+    ? point.session_id : null;
+}
+
+function pointKey(point: ExerciseTrendPoint) {
+  if (point.source !== 'local' && !workbookSessionId(point)) return workbookDayKey(point.date);
   return point.session_id ? `session:${point.session_id}` : `date:${point.date}|${point.source}`;
 }
 
+const sessionExerciseKey = (sessionId: string, exerciseId: string) => JSON.stringify([sessionId, exerciseId]);
+
 export function mergeExerciseTrends(feed: ExerciseTrendSeries[], local: ExerciseTrendSeries[]) {
-  const result = new Map<string, ExerciseTrendSeries>();
-  for (const group of [...feed, ...local]) {
-    const key = exerciseTrendKey(group);
-    const current = result.get(key) ?? { ...group, points: [] };
-    const known = new Map(current.points.map((point) => [pointKey(point), point]));
-    for (const point of group.points) {
-      const pointKeyValue = pointKey(point);
-      if (!known.has(pointKeyValue) || point.source === 'local') known.set(pointKeyValue, point);
+  const groups = [...feed, ...local];
+  const synced = new Set<string>();
+  const stableWorkbookDays = new Set<string>();
+  for (const { exercise_id, points } of groups) {
+    for (const point of points) {
+      const sessionId = workbookSessionId(point);
+      if (sessionId) {
+        synced.add(sessionExerciseKey(sessionId, exercise_id));
+        stableWorkbookDays.add(JSON.stringify([exercise_id, point.date]));
+      }
     }
-    current.name = group.name || current.name;
-    current.load_type = group.load_type || current.load_type;
-    current.points = Array.from(known.values())
-      .filter((point) => point.source !== 'local' || !known.has(workbookDayKey(point.date)))
-      .sort((a, b) => a.date.localeCompare(b.date) || (a.session_id ?? '').localeCompare(b.session_id ?? ''));
+  }
+
+  const result = new Map<string, { series: ExerciseTrendSeries; points: Map<string, ExerciseTrendPoint> }>();
+  for (const group of groups) {
+    const key = exerciseTrendKey(group);
+    const current = result.get(key) ?? { series: group, points: new Map<string, ExerciseTrendPoint>() };
+    for (const point of group.points) {
+      if (point.source === 'local' && point.session_id && synced.has(sessionExerciseKey(point.session_id, group.exercise_id))) continue;
+      const id = pointKey(point);
+      if (!current.points.has(id)) current.points.set(id, point);
+    }
     result.set(key, current);
   }
-  return Array.from(result.values()).sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'));
+
+  return Array.from(result.values(), ({ series, points }) => {
+    const values = Array.from(points.values());
+    const localCounts = new Map<string, number>();
+    for (const point of values) {
+      if (point.source === 'local') localCounts.set(point.date, (localCounts.get(point.date) ?? 0) + 1);
+    }
+    // A legacy workbook point can stand in for a lone local record on that day.
+    // With multiple sessions, the date does not identify which record it represents.
+    const merged = values.filter(({ source, date }) => source !== 'local'
+      || !points.has(workbookDayKey(date)) || stableWorkbookDays.has(JSON.stringify([series.exercise_id, date]))
+      || localCounts.get(date) !== 1);
+    merged.sort((a, b) => a.date.localeCompare(b.date) || (a.session_id ?? '').localeCompare(b.session_id ?? ''));
+    return { ...series, points: merged };
+  }).filter(({ points }) => points.length)
+    .sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'));
 }
 
 function historyFromDays(days: DailyDashboardEntry[], first: string, last: string): DashboardHistorySeries {

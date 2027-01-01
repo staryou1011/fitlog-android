@@ -68,7 +68,48 @@ describe('trend selectors', () => {
     expect(points.get('row|normal')).toEqual([local]);
   });
 
-  test('deduplicates repeated points with the same session id', () => {
+  test('uses the workbook grip for a known session and removes the obsolete local series', () => {
+    const corrected = { ...workbook, date: '2026-12-28', session_id: local.session_id };
+    const cloud = { ...bench, grip: 'narrow', points: [corrected] };
+    const obsolete = { ...bench, points: [{ ...local, date: corrected.date }] };
+    expect(mergeExerciseTrends([cloud], [obsolete])).toEqual([cloud]);
+  });
+
+  test('prefers workbook metrics for a matching session and grip while retaining other exercises in that session', () => {
+    const corrected = { ...workbook, session_id: local.session_id };
+    const cloud = { ...bench, points: [corrected] };
+    const otherExercise = { ...bench, exercise_id: 'row', name: 'Row', points: [local] };
+    expect(mergeExerciseTrends([cloud], [{ ...bench, points: [local] }, otherExercise]))
+      .toEqual([cloud, otherExercise]);
+  });
+
+  test('keeps local workouts with no matching session, including a second workout on the same date', () => {
+    const first = { ...workbook, session_id: 'first-workout' };
+    const later = { ...local, date: '2026-12-25', session_id: 'unsynced-workout' };
+    expect(mergeExerciseTrends([{ ...bench, points: [first] }], [{ ...bench, points: [later, local] }]))
+      .toEqual([{ ...bench, points: [local, first, later] }]);
+  });
+
+  test.each([null, 'workbook-2026-12-24'])('preserves both distinct local sessions when a legacy id %s is ambiguous', (session_id) => {
+    const legacy = { ...workbook, session_id };
+    const second = { ...local, session_id: 'second-workout' };
+    const [merged] = mergeExerciseTrends([{ ...bench, points: [legacy] }], [{ ...bench, points: [local, second] }]);
+    expect(merged.points).toHaveLength(3);
+    expect(merged.points).toEqual(expect.arrayContaining([legacy, local, second]));
+  });
+
+  test('keeps a second local training when a legacy point shares a date with a grip correction', () => {
+    const corrected = { ...workbook, session_id: local.session_id };
+    const cloud = [
+      { ...bench, points: [workbook] },
+      { ...bench, grip: 'narrow', points: [corrected] },
+    ];
+    const second = { ...local, session_id: 'second-workout' };
+    expect(mergeExerciseTrends(cloud, [{ ...bench, points: [local, second] }]))
+      .toEqual([{ ...bench, points: [second, workbook] }, cloud[1]]);
+  });
+
+  test('deduplicates repeated points with the same session id in a mixed-source series', () => {
     const series: ExerciseTrendSeries = {
       exercise_id: 'squat', name: 'Squat', grip: null, load_type: 'weighted', points: [
         { date: '2026-12-24', session_id: 'session-1', representative_weight_kg: 80, average_working_weight_kg: 75, extra_load_kg: null, total_reps: 20, working_sets: 3, volume_kg: 1500, max_reps: 8, source: 'workbook' },
@@ -77,6 +118,6 @@ describe('trend selectors', () => {
     };
     const merged = mergeExerciseTrends([series], []);
     expect(merged[0].points).toHaveLength(1);
-    expect(merged[0].points[0]).toMatchObject({ session_id: 'session-1', representative_weight_kg: 82.5 });
+    expect(merged[0].points[0]).toMatchObject({ session_id: 'session-1', representative_weight_kg: 80 });
   });
 });

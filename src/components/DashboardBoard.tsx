@@ -3,6 +3,7 @@ import MaterialCommunityIcons from '@expo/vector-icons/MaterialCommunityIcons';
 import { router, useFocusEffect, useLocalSearchParams } from 'expo-router';
 import { ActivityIndicator, Modal, Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
+import { DashboardExerciseNotes } from './DashboardExerciseNotes';
 import { DashboardSyncModal, SyncFeedback, SyncRefresh, SyncTime } from './DashboardSync';
 import { DailyStepsCard } from './DailyStepsCard';
 import { Donut, StackedBar } from './FitLogCharts';
@@ -121,6 +122,7 @@ function TrainingExercise({ exercise }: { exercise: ActualExercise }) {
       <View style={ui.fill}><Text style={ui.subtitle}>{exercise.name}</Text><Text style={ui.muted}>{loadLabel(exercise.load_type)} · {exercise.working_sets} 工作组 · {exercise.warmup_sets} 热身组 · {optional(exercise.total_reps, ' 次')}</Text></View>
       <Badge tone={exercise.load_type === 'bodyweight' ? 'info' : exercise.load_type === 'bodyweight_plus' ? 'warning' : 'neutral'}>{open ? '收起' : '明细'}</Badge>
     </Pressable>
+    <DashboardExerciseNotes grip={exercise.grip} note={exercise.note} />
     {open && <View style={styles.setList}>{exercise.sets.map((set) => <Text key={`${set.set_index}-${set.is_warmup ? 'w' : 'x'}`} style={ui.muted}>{set.is_warmup ? '热身' : '工作'} {set.set_index} · {loadLabel(set.load_type)} · {set.load_type === 'weighted' ? optional(set.weight_kg, ' kg') : set.load_type === 'bodyweight_plus' ? `+${optional(set.extra_load_kg, ' kg')}` : '自重'} · {optional(set.reps, ' 次')} · RIR {set.rir == null ? '未记' : set.rir}</Text>)}</View>}
   </View>;
 }
@@ -311,9 +313,12 @@ function PlanView({ date, entry, context, month, setMonth, today, onDate, manage
       {detailsOpen && <>
         {(merged.training?.exercises ?? []).length > 0 && <View style={styles.setList}>
           <Text style={ui.label}>当日计划动作</Text>
-          {(merged.training?.exercises ?? []).map((exercise, index) => <View key={`${exercise.exercise_id ?? exercise.name}-${index}`} style={ui.row}>
-            <Text style={[ui.text, ui.fill]}>{exercise.name}</Text>
-            <Text style={ui.muted}>{exercise.sets_summary}</Text>
+          {(merged.training?.exercises ?? []).map((exercise, index) => <View key={`${exercise.exercise_id ?? exercise.name}-${index}`}>
+            <View style={ui.row}>
+              <Text style={[ui.text, ui.fill]}>{exercise.name}</Text>
+              <Text style={ui.muted}>{exercise.sets_summary}</Text>
+            </View>
+            <DashboardExerciseNotes note={exercise.note} />
           </View>)}
         </View>}
         {entry?.nutrition && <DashboardNutritionCards nutrition={entry.nutrition} />}

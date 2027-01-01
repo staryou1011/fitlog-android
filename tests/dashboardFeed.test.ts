@@ -500,6 +500,24 @@ describe('SQLite dashboard cache and upgrade', () => {
     expect(await getDashboardSyncInfo()).toMatchObject({ coachNote: null });
   });
 
+  test('keeps cached feed generation time separate from sync checks and resets it when clearing cache', async () => {
+    mockSqlite.run('INSERT OR REPLACE INTO app_settings VALUES (?, ?)', ['dashboard-sync', JSON.stringify({ preview: false })]);
+    expect((await getDashboardSyncInfo()).feedGeneratedAt).toBeNull();
+    await configureDashboard(source);
+    await refreshDashboardFeed({ fetcher: async () => response(sample) });
+    expect(await getDashboardSyncInfo()).toMatchObject({ feedGeneratedAt: sample.generated_at, lastSyncedAt: expect.any(String) });
+
+    await refreshDashboardFeed({ fetcher: async () => response(null, { status: 304 }) });
+    await expect(refreshDashboardFeed({ fetcher: async () => response(null, { status: 404 }) })).rejects.toThrow('HTTP 404');
+    expect((await getDashboardSyncInfo()).feedGeneratedAt).toBe(sample.generated_at);
+
+    const generated_at = '2024-02-29T10:55:00+08:00';
+    await importDashboardFeed(JSON.stringify({ ...sample, generated_at }));
+    expect((await getDashboardSyncInfo()).feedGeneratedAt).toBe(generated_at);
+    await clearDashboardCache();
+    expect((await getDashboardSyncInfo()).feedGeneratedAt).toBeNull();
+  });
+
   test('does not reuse a non-GitHub credential for GitHub uploads', async () => {
     const token = randomUUID();
     await configureDashboard(source, token);

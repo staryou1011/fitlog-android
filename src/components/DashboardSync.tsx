@@ -15,13 +15,26 @@ export function SyncFeedback() {
   return feedback ? <Text accessibilityLiveRegion="polite" style={feedback.failed ? ui.warning : ui.accent}>{feedback.text}</Text> : null;
 }
 
-export function SyncTime() {
-  const { info, badge } = useDashboardFeed();
-  if (badge) return <Badge tone={/失败|离线|待传/.test(badge) ? 'warning' : 'accent'}>{badge}</Badge>;
-  const time = info?.lastSyncedAt ? new Date(info.lastSyncedAt).toLocaleString('zh-CN', {
+function formatSyncTime(value: string | null | undefined, includeYear = false) {
+  if (!value) return null;
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return null;
+  return date.toLocaleString('zh-CN', {
+    year: includeYear ? 'numeric' : undefined,
     month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false,
-  }) : null;
-  return <Badge icon="clock-outline" numberOfLines={1}>{time ? `上次同步 ${time}` : '尚未联网同步'}</Badge>;
+  });
+}
+
+export function SyncTime({ showStatus = true }: { showStatus?: boolean }) {
+  const { info, badge } = useDashboardFeed();
+  if (showStatus && badge) return <Badge tone={/失败|离线|待传/.test(badge) ? 'warning' : 'accent'}>{badge}</Badge>;
+  const time = formatSyncTime(info?.lastSyncedAt);
+  return <Badge icon="clock-outline" numberOfLines={1}>{time ? `上次同步检查 ${time}` : '尚未联网同步'}</Badge>;
+}
+
+export function FeedGeneratedTime({ value }: { value?: string | null }) {
+  const time = formatSyncTime(value, true);
+  return <Text style={ui.muted}>{time ? `正文生成 ${time}` : '正文生成时间未记录'}</Text>;
 }
 
 export function SyncRefresh({ compact = false }: { compact?: boolean }) {
@@ -91,10 +104,11 @@ export function DashboardSyncModal({ visible, onClose }: { visible: boolean; onC
             <Action icon="close" label="关闭同步设置" onPress={onClose} />
           </View>
           <View style={ui.wrap}>
-            <SyncTime />
+            <SyncTime showStatus={false} />
             <Badge tone="info">已缓存 {info?.count ?? 0} 天</Badge>
             {info?.preview && <Badge tone="warning">示例预览</Badge>}
           </View>
+          <FeedGeneratedTime value={info?.feedGeneratedAt} />
           {info?.etag && <Text style={ui.muted} numberOfLines={2}>ETag {info.etag}</Text>}
           {info?.error && <Text style={ui.warning}>上次同步失败 · {info.error}</Text>}
           <SyncFeedback />

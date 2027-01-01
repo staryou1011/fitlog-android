@@ -1280,7 +1280,7 @@ export const DEFAULT_DASHBOARD_SOURCE: DashboardSource = {
   mode: 'url', url: '', repo: '', branch: '', path: '', autoSync: true,
 };
 const defaultDashboardState: DashboardSyncState = {
-  preview: true, lastSyncedAt: null, etag: null, error: null, coachNote: null, period: null,
+  preview: true, lastSyncedAt: null, feedGeneratedAt: null, etag: null, error: null, coachNote: null, period: null,
   feedRevision: 1, energyProfile: null, trainingProgress: null, periodEnergySummary: null,
   historySeries: null, exerciseTrends: null,
 };
@@ -1331,6 +1331,7 @@ export function saveDashboardFeed(feed: DashboardFeed | null, patch: Partial<Das
       }
       if (feed.coach_note !== undefined) patch = { ...patch, coachNote: feed.coach_note };
       if (feed.period_summary !== undefined) patch = { ...patch, period: feed.period_summary };
+      patch = { ...patch, feedGeneratedAt: feed.generated_at };
       if ('feed_revision' in feed && (feed.feed_revision === 2 || feed.feed_revision === 3)) {
         patch = {
           ...patch,
